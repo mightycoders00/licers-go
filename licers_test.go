@@ -1,0 +1,433 @@
+package licers
+
+// Runs every client call against the shared fake server (../testkit), which
+// signs with a real Ed25519 key and misbehaves on purpose.
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var (
+	kitBase string
+	kitPub  string
+)
+
+func TestMain(m *testing.M) {
+	kit := filepath.Join("..", "testkit", "fake-server.mjs")
+	// The shared fake server lives in the Licers monorepo, not in the public
+	// licers-go repo. There, skip cleanly instead of failing on a missing file.
+	if _, err := os.Stat(kit); err != nil {
+		fmt.Println("skipping: the shared test server (../testkit) is not in this checkout")
+		os.Exit(0)
+	}
+	cmd := exec.Command("node", kit)
+	stdin, _ := cmd.StdinPipe() // the server exits when this closes
+	stdout, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		fmt.Println("node is required for these tests:", err)
+		os.Exit(1)
+	}
+	line, _ := bufio.NewReader(stdout).ReadString('\n')
+	kitBase = "http://127.0.0.1:" + strings.TrimSpace(strings.TrimPrefix(line, "PORT "))
+	kitPub = getJSON("/pub")["public_key"].(string)
+	os.Unsetenv("LICERS_NO_NOTICE")
+	code := m.Run()
+	stdin.Close()
+	_ = cmd.Wait()
+	os.Exit(code)
+}
+
+func getJSON(path string) map[string]any {
+	resp, err := http.Get(kitBase + path)
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+	var v map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func client(t *testing.T, scenario string, opts ...func(*Options)) *Client {
+	t.Helper()
+	o := &Options{APIURL: kitBase + "/s/" + scenario, HWID: "hw-1"}
+	for _, f := range opts {
+		f(o)
+	}
+	c, err := New(kitPub, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+var ctx = context.Background()
+
+func wantKind(t *testing.T, err error, target *Error, what string) {
+	t.Helper()
+	if !errors.Is(err, target) {
+		t.Fatalf("%s: want %v, got %v (%T)", what, target.Kind, err, err)
+	}
+}
+
+func TestEd25519VectorsFromNode(t *testing.T) {
+	v := getJSON("/vectors")
+	pk, _ := base64.StdEncoding.DecodeString(v["public_key"].(string))
+	n := 0
+	for _, x := range v["vectors"].([]any) {
+		x := x.(map[string]any)
+		msg, _ := base64.StdEncoding.DecodeString(x["msg"].(string))
+		c := &Client{key: ed25519.PublicKey(pk)}
+		ok := c.verify(string(msg), x["sig"])
+		if ok != x["ok"].(bool) {
+			t.Fatalf("vector %d (%v): got %v", n, x["note"], ok)
+		}
+		n++
+	}
+	if n < 150 {
+		t.Fatalf("only %d vectors", n)
+	}
+}
+
+func TestValidateSignedAndFeaturesFromSignedCopy(t *testing.T) {
+	var notices []string
+	c := client(t, "ok", func(o *Options) { o.OnNotice = func(s string) { notices = append(notices, s) } })
+	r, err := c.Validate(ctx, "K")
+	if err != nil || !r.Valid {
+		t.Fatalf("validate: %v %+v", err, r)
+	}
+	if r.ProductID != "prod_A" || r.ExpiresAt != "" {
+		t.Fatalf("product/expiry: %+v", r)
+	}
+	if !r.FeatureBool("pro") {
+		t.Fatal("pro")
+	}
+	if n, ok := r.FeatureInt("seats"); !ok || n != 5 {
+		t.Fatal("seats", n, ok)
+	}
+	if s, _ := r.FeatureString("name"); s != "Ünïcode ✓" {
+		t.Fatalf("name %q", s)
+	}
+	if r.Feature("admin") != nil {
+		t.Fatal("plaintext features were trusted")
+	}
+	u := r.Usage
+	if u == nil || u.Used != 7 || *u.Limit != 10 || *u.Remaining() != 3 || u.Reset != "monthly" {
+		t.Fatalf("usage %+v", u)
+	}
+	if r.Notice != "Please upgrade the Licers SDK" || len(notices) != 1 || notices[0] != r.Notice {
+		t.Fatalf("notice %q %v", r.Notice, notices)
+	}
+	if _, err := c.Validate(ctx, "K"); err != nil || len(notices) != 1 {
+		t.Fatal("notice must be delivered once per process")
+	}
+}
+
+func TestValidateRefusesForgedUnsignedReplayed(t *testing.T) {
+	for _, sc := range []string{"forged", "unsigned", "replay"} {
+		r, err := client(t, sc).Validate(ctx, "K")
+		wantKind(t, err, ErrSignature, sc)
+		if r != nil {
+			t.Fatal("result returned with an error")
+		}
+	}
+}
+
+func TestValidateDropsUnsignedExtras(t *testing.T) {
+	r, err := client(t, "badextras").Validate(ctx, "K")
+	if err != nil || !r.Valid || r.Usage != nil || r.Notice != "" {
+		t.Fatalf("%v %+v", err, r)
+	}
+}
+
+func TestValidateProductPin(t *testing.T) {
+	_, err := client(t, "prodB", func(o *Options) { o.ProductID = "prod_A" }).Validate(ctx, "K")
+	wantKind(t, err, ErrProductMismatch, "pin")
+	var le *Error
+	if !errors.As(err, &le) || le.Expected != "prod_A" || le.Actual != "prod_B" || !IsRefusal(err) {
+		t.Fatalf("mismatch details: %+v", le)
+	}
+	r, err := client(t, "prodB").Validate(ctx, "K")
+	if err != nil || r.ProductID != "prod_B" {
+		t.Fatal(err, r)
+	}
+}
+
+func TestValidateTransportCases(t *testing.T) {
+	r, err := client(t, "refuse").Validate(ctx, "K")
+	if err != nil || r.Valid || r.Error != "License has expired" {
+		t.Fatalf("refuse: %v %+v", err, r)
+	}
+	_, err = client(t, "down").Validate(ctx, "K")
+	wantKind(t, err, ErrServer, "down")
+	if le := err.(*Error); le.Status != 503 || !IsNetwork(err) {
+		t.Fatalf("down: %+v", le)
+	}
+	_, err = client(t, "redirect").Validate(ctx, "K")
+	wantKind(t, err, ErrProtocol, "redirect")
+	if getJSON("/hits/evil")["hits"].(float64) != 0 {
+		t.Fatal("redirect was followed")
+	}
+	_, err = client(t, "html").Validate(ctx, "K")
+	wantKind(t, err, ErrProtocol, "html")
+
+	dead, _ := New(kitPub, &Options{APIURL: "http://127.0.0.1:9", Timeout: 2 * time.Second, HWID: "x"})
+	_, err = dead.Validate(ctx, "K")
+	wantKind(t, err, ErrNetwork, "offline")
+	if !IsNetwork(err) || IsRefusal(err) || errors.Unwrap(err) == nil {
+		t.Fatal("network helpers / wrapped cause")
+	}
+}
+
+func TestCustomHTTPClientStillRefusesRedirects(t *testing.T) {
+	hc := &http.Client{CheckRedirect: nil} // default policy would follow
+	c := client(t, "redirect", func(o *Options) { o.HTTPClient = hc })
+	before := getJSON("/hits/evil")["hits"].(float64)
+	_, err := c.Validate(ctx, "K")
+	wantKind(t, err, ErrProtocol, "redirect via custom client")
+	if getJSON("/hits/evil")["hits"].(float64) != before || hc.CheckRedirect != nil {
+		t.Fatal("custom client followed a redirect, or was modified")
+	}
+}
+
+func TestContextCancel(t *testing.T) {
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := client(t, "ok").Validate(cctx, "K")
+	wantKind(t, err, ErrNetwork, "cancelled context")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cause should be context.Canceled: %v", err)
+	}
+}
+
+func TestUsageCredits(t *testing.T) {
+	u, err := client(t, "ok").RecordUsage(ctx, "K", 1)
+	if err != nil || u.Used != 38 || *u.Limit != 100 || *u.Remaining() != 62 || u.Spent != 1 {
+		t.Fatalf("%v %+v", err, u)
+	}
+	un, err := client(t, "unlimited").GetUsage(ctx, "K")
+	if err != nil || un.Limit != nil || un.Remaining() != nil || un.Spent != 0 {
+		t.Fatalf("unlimited %v %+v", err, un)
+	}
+	_, err = client(t, "forged").RecordUsage(ctx, "K", 1)
+	wantKind(t, err, ErrSignature, "forged")
+	_, err = client(t, "swap").RecordUsage(ctx, "K", 50)
+	wantKind(t, err, ErrSignature, "swap")
+	_, err = client(t, "exceeded").RecordUsage(ctx, "K", 1)
+	wantKind(t, err, ErrUsageExceeded, "exceeded")
+	if le := err.(*Error); le.Reported == nil || *le.Reported.Remaining() != 0 || le.Status != 403 {
+		t.Fatalf("reported %+v", le.Reported)
+	}
+}
+
+func TestRemoteVariables(t *testing.T) {
+	v, err := client(t, "ok").GetVariables(ctx, "K")
+	if err != nil || v["download_url"] != "https://good.example/app.zip" || v["motd"] != "Héllo — ✓ \"quoted\"\nline2" || len(v) != 2 {
+		t.Fatalf("%v %v", err, v)
+	}
+	val, ok, err := client(t, "ok").GetVariable(ctx, "K", "missing")
+	if err != nil || ok || val != "" {
+		t.Fatal("missing variable")
+	}
+	_, err = client(t, "forged").GetVariables(ctx, "K")
+	wantKind(t, err, ErrSignature, "forged vars")
+}
+
+func TestFloatingSession(t *testing.T) {
+	c := client(t, "ok")
+	s, err := c.StartSession(ctx, "K", nil)
+	if err != nil || !s.Active() || s.SeatsUsed != 1 || s.SeatsMax != 2 || s.LeaseID() != "L-1" {
+		t.Fatalf("%v %+v", err, s)
+	}
+	if st, exp := c.Heartbeat(ctx, s.LeaseID()); st != Held || len(exp) != 24 {
+		t.Fatal("heartbeat", st, exp)
+	}
+	s.Stop()
+	s.Stop() // twice is fine
+	if s.Active() {
+		t.Fatal("still active")
+	}
+	wantKind(t, s.EnsureActive(), ErrSeatUnavailable, "after stop")
+	_, err = client(t, "full").StartSession(ctx, "K", nil)
+	wantKind(t, err, ErrSeatUnavailable, "full")
+	for sc, want := range map[string]HeartbeatState{"forged": Lost, "gone": Lost, "down": Unconfirmed} {
+		if st, _ := client(t, sc).Heartbeat(ctx, "L-1"); st != want {
+			t.Fatalf("%s: got %v", sc, st)
+		}
+	}
+}
+
+// The 'gone' session's first heartbeat (about 30 s in) is refused: onLost must fire.
+func TestSessionLostCallback(t *testing.T) {
+	t.Parallel()
+	got := make(chan string, 1)
+	s, err := client(t, "gone").StartSession(ctx, "K", func(r string) { got <- r })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	select {
+	case r := <-got:
+		if r != "The license server ended this session." || s.Active() || s.LostReason() != r {
+			t.Fatalf("lost: %q active=%v", r, s.Active())
+		}
+		wantKind(t, s.EnsureActive(), ErrSeatUnavailable, "lost seat")
+	case <-time.After(45 * time.Second):
+		t.Fatal("onLost never fired")
+	}
+}
+
+func TestStopDuringHeartbeatWaitsForIt(t *testing.T) {
+	// Stop right after start: no callback, no panic, returns promptly.
+	var calls atomic.Int32
+	s, err := client(t, "ok").StartSession(ctx, "K", func(string) { calls.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	s.Stop()
+	if time.Since(start) > 3*time.Second || calls.Load() != 0 {
+		t.Fatal("stop was slow or called onLost")
+	}
+}
+
+func TestPlan(t *testing.T) {
+	exp := time.Now().Add(60 * time.Second).UTC().Format("2006-01-02T15:04:05.000Z")
+	d, iv := plan(exp, 30*time.Second, time.Time{})
+	// Interval: the smaller of the server's 30 s and half the time left (just under 30 s here).
+	if iv > 30*time.Second || iv < 29*time.Second || time.Until(d) < 85*time.Second || time.Until(d) > 91*time.Second {
+		t.Fatal(iv, time.Until(d))
+	}
+	_, iv = plan(time.Now().Add(10*time.Second).UTC().Format(time.RFC3339Nano), 30*time.Second, time.Time{})
+	if iv > 5*time.Second || iv < 4*time.Second {
+		t.Fatal("short expiry must shorten the interval", iv)
+	}
+	prev := time.Now().Add(time.Hour)
+	if d, iv := plan("garbage", 1*time.Second, prev); !d.Equal(prev) || iv != minInterval {
+		t.Fatal("unparseable expiry keeps the previous deadline, interval clamped")
+	}
+}
+
+func TestUpdateCheck(t *testing.T) {
+	u, err := client(t, "ok").CheckUpdate(ctx, "K", "1.0.0", "")
+	if err != nil || !u.UpdateAvailable || u.Version != "2.0.0" || u.Size != 1234 || u.Channel != "stable" || u.DownloadURL != "https://x.example/dl" {
+		t.Fatalf("%v %+v", err, u)
+	}
+	n, err := client(t, "none").CheckUpdate(ctx, "K", "2.0.0", "stable")
+	if err != nil || n.UpdateAvailable || n.Version != "" {
+		t.Fatalf("none %v %+v", err, n)
+	}
+	_, err = client(t, "forged").CheckUpdate(ctx, "K", "1.0.0", "stable")
+	wantKind(t, err, ErrSignature, "forged update")
+}
+
+func TestOfflineLicense(t *testing.T) {
+	tok := func(c string) string { return getJSON("/offline?case=" + c)["token"].(string) }
+	l, err := VerifyOfflineLicense(kitPub, tok("ok"), &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"})
+	if err != nil || l.Customer != "Jane" || l.Key != "PY-OFFLINE" || !l.FeatureBool("pro") || l.ExpiresAt < time.Now().Unix() {
+		t.Fatalf("%v %+v", err, l)
+	}
+	if l, err := VerifyOfflineLicense(kitPub, tok("anydevice"), &OfflineOptions{HWID: "whatever"}); err != nil || l.ExpiresAt != 0 {
+		t.Fatal("anydevice", err)
+	}
+	cases := []struct {
+		token string
+		opts  *OfflineOptions
+		want  *Error
+	}{
+		{tok("ok"), &OfflineOptions{HWID: "other"}, ErrInvalidLicense},
+		{tok("prodB"), &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"}, ErrProductMismatch},
+		{tok("expired"), &OfflineOptions{HWID: "hw-1"}, ErrInvalidLicense},
+		{tok("badexpiry"), &OfflineOptions{HWID: "hw-1"}, ErrInvalidLicense},
+		{tok("tampered"), &OfflineOptions{HWID: "hw-1"}, ErrSignature},
+		{"garbage", &OfflineOptions{HWID: "hw-1"}, ErrSignature},
+		{tok("ok") + ".extra", &OfflineOptions{HWID: "hw-1"}, ErrSignature},
+	}
+	for i, c := range cases {
+		_, err := VerifyOfflineLicense(kitPub, c.token, c.opts)
+		wantKind(t, err, c.want, fmt.Sprint("offline case ", i))
+	}
+	path := filepath.Join(t.TempDir(), "license.lic")
+	if err := os.WriteFile(path, []byte(tok("ok")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyOfflineLicense(kitPub, path, &OfflineOptions{HWID: "hw-1"}); err != nil {
+		t.Fatal("from a path:", err)
+	}
+}
+
+func TestHWIDMatchesNodeSDK(t *testing.T) {
+	h := HWID()
+	if len(h) != 64 || strings.ToLower(h) != h || strings.Trim(h, "0123456789abcdef") != "" {
+		t.Fatalf("bad hwid %q", h)
+	}
+	nodeSDK, _ := filepath.Abs(filepath.Join("..", "node", "dist", "esm", "index.js"))
+	if _, err := os.Stat(nodeSDK); err != nil {
+		t.Skip("Node SDK not built")
+	}
+	url := "file:///" + strings.TrimPrefix(filepath.ToSlash(nodeSDK), "/")
+	out, err := exec.Command("node", "--input-type=module", "-e", fmt.Sprintf("import(%q).then(m => console.log(m.getHwid()))", url)).Output()
+	if err != nil || strings.TrimSpace(string(out)) != h {
+		t.Fatalf("Node and Go disagree on this machine's id: %q vs %q (%v)", strings.TrimSpace(string(out)), h, err)
+	}
+}
+
+func TestUserAgentAndConcurrency(t *testing.T) {
+	c := client(t, "ok")
+	f := client(t, "forged")
+	var wg sync.WaitGroup
+	var ok, refused atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if i%2 == 0 {
+					if r, err := c.Validate(ctx, "K"); err == nil && r.Valid {
+						ok.Add(1)
+					}
+				} else if _, err := f.Validate(ctx, "K"); errors.Is(err, ErrSignature) {
+					refused.Add(1)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ok.Load() != 20 || refused.Load() != 20 {
+		t.Fatal(ok.Load(), refused.Load())
+	}
+	if ua := getJSON("/ua")["user_agent"]; ua != "licers-go/"+Version {
+		t.Fatalf("User-Agent %v", ua)
+	}
+}
+
+func TestConfigErrors(t *testing.T) {
+	for _, k := range []string{"", "not base64!", base64.StdEncoding.EncodeToString([]byte("short"))} {
+		_, err := New(k, nil)
+		wantKind(t, err, ErrConfig, "public key "+k)
+	}
+	if _, err := New(kitPub, nil); err != nil {
+		t.Fatal("nil options must work:", err)
+	}
+	var e error = &Error{Kind: KindSignature, Message: "x"}
+	if errors.Is(e, ErrNetwork) || !errors.Is(e, ErrSignature) || KindSignature.String() != "signature" {
+		t.Fatal("errors.Is semantics")
+	}
+}

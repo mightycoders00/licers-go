@@ -1,0 +1,3 @@
+# gofmt requires LF; keep it on Windows checkouts too.
+*.go text eol=lf
+go.mod text eol=lf
