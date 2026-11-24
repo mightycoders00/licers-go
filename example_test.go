@@ -18,7 +18,7 @@ func Example() {
 		log.Fatal(err)
 	}
 	ctx := context.Background()
-	key := "PY-XXXXXXXXXXXXXXXX" // the customer's license key
+	key := "XXXX-XXXX-XXXX-XXXX" // the customer's license key
 
 	result, err := client.Validate(ctx, key)
 	switch {

@@ -13,7 +13,7 @@
 //	if err != nil {
 //		log.Fatal(err)
 //	}
-//	result, err := client.Validate(ctx, "PY-XXXXXXXXXXXXXXXX")
+//	result, err := client.Validate(ctx, "XXXX-XXXX-XXXX-XXXX")
 //	switch {
 //	case licers.IsNetwork(err):
 //		// offline or an outage: retry, or apply a grace period
