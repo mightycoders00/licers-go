@@ -23,7 +23,7 @@ import (
 
 // Version is this SDK's version. The server records it (from the User-Agent)
 // for Analytics and SDK Health.
-const Version = "1.0.1"
+const Version = "1.1.0"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
@@ -66,6 +66,8 @@ type Client struct {
 	hwid       string
 	http       *http.Client
 	onNotice   func(string)
+	filesMu    sync.Mutex
+	files      map[string]*serverFile
 }
 
 // New returns a client for your account's public key (Dashboard → Integration).
@@ -108,6 +110,7 @@ func New(publicKey string, opts *Options) (*Client, error) {
 		hwid:       opts.HWID,
 		http:       &hc,
 		onNotice:   opts.OnNotice,
+		files:      map[string]*serverFile{},
 	}, nil
 }
 
@@ -150,6 +153,9 @@ type ValidationResult struct {
 	Error string
 	// Notice is a signed SDK-upgrade message for you, the developer.
 	Notice string
+	// SignedOut is true when the key was a sign-in token that stopped working
+	// (signed out, or the license ended): forget it and sign in again.
+	SignedOut bool
 }
 
 // Feature returns an entitlement, or nil.
@@ -300,7 +306,9 @@ func (c *Client) device() string {
 	return HWID()
 }
 
-func (c *Client) verify(message string, sig any) bool {
+func (c *Client) verify(message string, sig any) bool { return verifyWith(c.key, message, sig) }
+
+func verifyWith(key ed25519.PublicKey, message string, sig any) bool {
 	s, ok := sig.(string)
 	if !ok {
 		return false
@@ -310,7 +318,7 @@ func (c *Client) verify(message string, sig any) bool {
 		return false
 	}
 	// crypto/ed25519 refuses non-canonical S, so signatures can't be re-shaped.
-	return ed25519.Verify(c.key, []byte(message), raw)
+	return ed25519.Verify(key, []byte(message), raw)
 }
 
 func (c *Client) post(ctx context.Context, path string, body map[string]any) (int, reply, error) {
@@ -383,7 +391,11 @@ func (c *Client) verifySigned(d reply, parts []any, n, what string) error {
 		msg = append(msg, part(p))
 	}
 	msg = append(msg, strconv.FormatInt(issued, 10))
-	if !c.verify(strings.Join(msg, "|"), d["signature"]) {
+	key, _, err := c.answerKey(d)
+	if err != nil {
+		return err
+	}
+	if !verifyWith(key, strings.Join(msg, "|"), d["signature"]) {
 		return newErr(KindSignature, "%s signature verification failed — response may be forged", what)
 	}
 	if d.str("nonce") != n {
@@ -432,7 +444,10 @@ func (c *Client) Validate(ctx context.Context, key string) (*ValidationResult, e
 	hwid := c.device()
 	n := newNonce()
 	deviceName, _ := os.Hostname()
-	body := map[string]any{"key": key, "hwid": hwid, "nonce": n, "device_name": deviceName, "platform": platformString()}
+	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n, "device_name": deviceName, "platform": platformString()})
+	if c.productID != "" {
+		body["product_id"] = c.productID
+	}
 	if c.appVersion != "" {
 		body["app_version"] = c.appVersion
 	}
@@ -441,7 +456,7 @@ func (c *Client) Validate(ctx context.Context, key string) (*ValidationResult, e
 		return nil, err
 	}
 	if status != 200 || d["valid"] != true {
-		return &ValidationResult{Features: map[string]any{}, Error: errorOr(d, "License is not valid")}, nil
+		return &ValidationResult{Features: map[string]any{}, Error: errorOr(d, "License is not valid"), SignedOut: d["signed_out"] == true}, nil
 	}
 	// Entitlements come from the SIGNED base64 copy, never the plaintext field.
 	fb64 := d.str("features_b64")
@@ -452,9 +467,17 @@ func (c *Client) Validate(ctx context.Context, key string) (*ValidationResult, e
 	if !ok {
 		return nil, newErr(KindSignature, "Response has no usable timestamp")
 	}
+	akey, file, err := c.answerKey(d)
+	if err != nil {
+		var le *Error
+		if errors.As(err, &le) && le.Kind == KindInvalidLicense {
+			return &ValidationResult{Features: map[string]any{}, Error: le.Message}, nil
+		}
+		return nil, err
+	}
 	product := part(d["product_id"])
 	msg := fmt.Sprintf("pylicense.v2|%s|%s|%s|%s|%d|%s", product, hwid, d.str("expires_at"), n, issued, fb64)
-	if !c.verify(msg, d["signature"]) {
+	if !verifyWith(akey, msg, d["signature"]) {
 		return nil, newErr(KindSignature, "Signature verification failed — response may be forged")
 	}
 	if d.str("nonce") != n {
@@ -466,6 +489,14 @@ func (c *Client) Validate(ctx context.Context, key string) (*ValidationResult, e
 	}
 	if err := c.checkProduct(d["product_id"]); err != nil {
 		return nil, err
+	}
+	if file != nil {
+		// From a license server, the file decides entitlements and end date.
+		features = make(map[string]any, len(file.features))
+		for k, v := range file.features {
+			features[k] = v
+		}
+		return &ValidationResult{Valid: true, ProductID: product, ExpiresAt: isoDate(file.expiresAt), Features: features}, nil
 	}
 	return &ValidationResult{
 		Valid: true, ProductID: product, ExpiresAt: d.str("expires_at"), Features: features,
@@ -533,7 +564,7 @@ func (c *Client) validateUsage(d reply, product, hwid, n string, issued int64) *
 func (c *Client) RecordUsage(ctx context.Context, key string, amount uint32) (*Usage, error) {
 	hwid := c.device()
 	n := newNonce()
-	status, d, err := c.post(ctx, "/api/v1/usage", map[string]any{"key": key, "hwid": hwid, "amount": amount, "nonce": n})
+	status, d, err := c.post(ctx, "/api/v1/usage", keyBody(key, map[string]any{"hwid": hwid, "amount": amount, "nonce": n}))
 	if err != nil {
 		return nil, err
 	}
@@ -551,7 +582,7 @@ func (c *Client) RecordUsage(ctx context.Context, key string, amount uint32) (*U
 			}
 			return nil, e
 		}
-		return nil, &Error{Kind: KindInvalidLicense, Status: status, Message: message}
+		return nil, refusal(status, d, message)
 	}
 	used, err := d.intField("used")
 	if err != nil {
@@ -607,7 +638,7 @@ func (c *Client) GetVariable(ctx context.Context, key, name string) (value strin
 func (c *Client) variables(ctx context.Context, key string, names []string) (map[string]string, error) {
 	hwid := c.device()
 	n := newNonce()
-	body := map[string]any{"key": key, "hwid": hwid, "nonce": n}
+	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n})
 	if names != nil {
 		body["names"] = names
 	}
@@ -616,7 +647,7 @@ func (c *Client) variables(ctx context.Context, key string, names []string) (map
 		return nil, err
 	}
 	if status != 200 {
-		return nil, &Error{Kind: KindInvalidLicense, Status: status, Message: errorOr(d, "Variables could not be fetched")}
+		return nil, refusal(status, d, "Variables could not be fetched")
 	}
 	vb64 := d.str("vars_b64")
 	if err := c.verifySigned(d, []any{"pylicense.vars.v1", d["product_id"], hwid, vb64, n}, n, "Variables"); err != nil {
@@ -644,7 +675,11 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	// The server caps hwid at 200 characters before signing; cap it the same way.
 	hwid := truncateRunes(c.device(), 200)
 	n := newNonce()
-	status, d, err := c.post(ctx, "/api/v1/lease", map[string]any{"key": key, "hwid": hwid, "nonce": n})
+	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n})
+	if c.productID != "" {
+		body["product_id"] = c.productID
+	}
+	status, d, err := c.post(ctx, "/api/v1/lease", body)
 	if err != nil {
 		return nil, err
 	}
@@ -652,11 +687,18 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 		return nil, &Error{Kind: KindSeatUnavailable, Status: status, Message: errorOr(d, "All concurrent sessions are in use")}
 	}
 	if status != 200 {
-		return nil, &Error{Kind: KindInvalidLicense, Status: status, Message: errorOr(d, "Could not acquire a seat")}
+		return nil, refusal(status, d, "Could not acquire a seat")
 	}
 	seats := d.object("seats")
 	if err := c.verifySigned(d, []any{"pylicense.lease.v1", d["product_id"], hwid, d["lease_id"], d["expires_at"], n, seats["used"], seats["max"]}, n, "Lease"); err != nil {
 		return nil, err
+	}
+	if _, file, err := c.answerKey(d); err != nil {
+		return nil, err
+	} else if file != nil {
+		if m, ok := seats.integer("max"); !ok || m > file.seats {
+			return nil, newErr(KindSignature, "The license server claims more seats than its file allows")
+		}
 	}
 	if err := c.checkProduct(d["product_id"]); err != nil {
 		return nil, err
@@ -704,12 +746,12 @@ func (c *Client) CheckUpdate(ctx context.Context, key, currentVersion, channel s
 		channel = "stable"
 	}
 	n := newNonce()
-	status, d, err := c.post(ctx, "/api/v1/update", map[string]any{"key": key, "current_version": currentVersion, "channel": channel, "nonce": n})
+	status, d, err := c.post(ctx, "/api/v1/update", keyBody(key, map[string]any{"current_version": currentVersion, "channel": channel, "nonce": n}))
 	if err != nil {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, &Error{Kind: KindInvalidLicense, Status: status, Message: errorOr(d, "Update check failed")}
+		return nil, refusal(status, d, "Update check failed")
 	}
 	var size int64
 	if v, present := d["size"]; present && v != nil {

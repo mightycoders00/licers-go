@@ -29,6 +29,15 @@ const (
 	KindSeatUnavailable
 	// KindConfig: bad configuration, e.g. a malformed public key.
 	KindConfig
+	// KindSignedOut: the sign-in token stopped working (signed out, or the
+	// license ended). Forget it and sign in again.
+	KindSignedOut
+	// KindSignIn: signing in could not start or go on (sign-in is off for the product...).
+	KindSignIn
+	// KindSignInDenied: the customer declined the sign-in.
+	KindSignInDenied
+	// KindSignInExpired: the sign-in code ran out before it was approved.
+	KindSignInExpired
 )
 
 func (k Kind) String() string {
@@ -51,6 +60,14 @@ func (k Kind) String() string {
 		return "seat_unavailable"
 	case KindConfig:
 		return "config"
+	case KindSignedOut:
+		return "signed_out"
+	case KindSignIn:
+		return "signin"
+	case KindSignInDenied:
+		return "signin_denied"
+	case KindSignInExpired:
+		return "signin_expired"
 	}
 	return "unknown"
 }
@@ -90,6 +107,10 @@ var (
 	ErrProtocol        = &Error{Kind: KindProtocol}
 	ErrSeatUnavailable = &Error{Kind: KindSeatUnavailable}
 	ErrConfig          = &Error{Kind: KindConfig}
+	ErrSignedOut       = &Error{Kind: KindSignedOut}
+	ErrSignIn          = &Error{Kind: KindSignIn}
+	ErrSignInDenied    = &Error{Kind: KindSignInDenied}
+	ErrSignInExpired   = &Error{Kind: KindSignInExpired}
 )
 
 // IsNetwork reports problems reaching the server (offline, 5xx): the cases
@@ -100,7 +121,7 @@ func IsNetwork(err error) bool {
 
 // IsRefusal reports that the server (or the product pin) says the key may not be used.
 func IsRefusal(err error) bool {
-	return errors.Is(err, ErrInvalidLicense) || errors.Is(err, ErrProductMismatch) || errors.Is(err, ErrUsageExceeded)
+	return errors.Is(err, ErrInvalidLicense) || errors.Is(err, ErrProductMismatch) || errors.Is(err, ErrUsageExceeded) || errors.Is(err, ErrSignedOut)
 }
 
 func newErr(k Kind, format string, args ...any) *Error {

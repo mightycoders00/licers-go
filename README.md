@@ -166,6 +166,34 @@ func main() {
 - The expiry uses the computer’s own clock.
 - A blank device id makes a file that works on any computer.
 
+## Sign in with email
+
+Instead of a key: `SignIn` shows a code and waits while the customer signs in to
+the customer portal with the email on their license and approves this computer.
+The token works wherever a key does, only on this device. Turn on "Sign in with
+email" for the product on the Products page first; set `Options.ProductID`.
+
+```go
+token, err := client.SignIn(ctx, func(s *licers.SignIn) { fmt.Println("Open", s.URL, "and enter", s.Code) })
+// keep the token, then use it instead of the key:
+r, err := client.Validate(ctx, token)
+if err == nil && r.SignedOut { /* signed out in the portal or dashboard: forget it, sign in again */ }
+_ = client.SignOut(ctx, token) // your app's "Sign out"
+```
+
+Calls return `ErrSignedOut` when the sign-in has ended. Waiting can end with
+`ErrSignInDenied` or `ErrSignInExpired`. `StartSignIn` gives you the code and URL
+for your own window; `s.Wait(ctx)` collects the token.
+
+## License server (no internet)
+
+For networks without internet, the customer runs the free Licers License Server
+(https://licers.com/docs#license-server). Point the client at it with
+`&licers.Options{APIURL: "http://licensing-pc:8090", ProductID: "..."}`, then
+`Validate(ctx, "")` or `StartSession(ctx, "", nil)` (the key can be empty). The
+SDK checks the server's file with your public key; entitlements, end date and
+seat limit come from that file.
+
 ## Usage credits
 
 Meter what the customer does: “100 exports”, “5,000 AI calls a month”. Spending is all or nothing.
