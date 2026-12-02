@@ -189,10 +189,13 @@ for your own window; `s.Wait(ctx)` collects the token.
 
 For networks without internet, the customer runs the free Licers License Server
 (https://licers.com/docs#license-server). Point the client at it with
-`&licers.Options{APIURL: "http://licensing-pc:8090", ProductID: "..."}`, then
+`&licers.Options{APIURL: "http://licensing-pc:8090", ProductID: "...", LocalServer: true}`, then
 `Validate(ctx, "")` or `StartSession(ctx, "", nil)` (the key can be empty). The
 SDK checks the server's file with your public key; entitlements, end date and
-seat limit come from that file.
+seat limit come from that file, and no seat lasts beyond the file. License-server
+mode must be on: only then are the server's answers trusted, and only for
+validating and seats. Usage credits, remote variables and update checks always
+come from Licers itself.
 
 ## Usage credits
 

@@ -24,6 +24,9 @@ type FloatingSession struct {
 	mu      sync.Mutex
 	leaseID string
 	lost    string
+	// notAfter: from a license server, when its server file ends. Nothing (not
+	// even the grace for a lost connection) runs past it.
+	notAfter time.Time
 
 	stop chan struct{}
 	done chan struct{}
@@ -40,6 +43,9 @@ func (c *Client) StartSession(ctx context.Context, key string, onLost func(reaso
 	s := &FloatingSession{
 		client: c, SeatsUsed: lease.SeatsUsed, SeatsMax: lease.SeatsMax, leaseID: lease.LeaseID,
 		stop: make(chan struct{}), done: make(chan struct{}),
+	}
+	if t, err := time.Parse(time.RFC3339Nano, lease.NotAfter); err == nil {
+		s.notAfter = t
 	}
 	go s.run(lease, onLost)
 	return s, nil
@@ -76,6 +82,21 @@ func plan(expiresAt string, interval time.Duration, prevDeadline time.Time) (tim
 func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 	defer close(s.done)
 	deadline, interval := plan(lease.ExpiresAt, time.Duration(lease.Interval)*time.Second, time.Time{})
+	capped := func() {
+		if s.notAfter.IsZero() {
+			return
+		}
+		if deadline.After(s.notAfter) {
+			deadline = s.notAfter
+		}
+		if left := time.Until(s.notAfter); left < interval {
+			interval = left
+			if interval < 100*time.Millisecond {
+				interval = 100 * time.Millisecond
+			}
+		}
+	}
+	capped()
 	lose := func(reason string) {
 		s.mu.Lock()
 		s.leaseID, s.lost = "", reason
@@ -94,6 +115,10 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 		}
 		id := s.LeaseID()
 		if id == "" {
+			return
+		}
+		if !s.notAfter.IsZero() && !time.Now().Before(s.notAfter) {
+			lose("The license server's license has ended.")
 			return
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -117,6 +142,7 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 			return
 		case Held:
 			deadline, interval = plan(exp, interval, deadline)
+			capped()
 		case Unconfirmed:
 			if time.Now().After(deadline) {
 				lose("Lost contact with the license server and the seat has expired.")
@@ -127,7 +153,9 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 }
 
 // Active is true while the seat is held. No network call.
-func (s *FloatingSession) Active() bool { return s.LeaseID() != "" }
+func (s *FloatingSession) Active() bool {
+	return s.LeaseID() != "" && (s.notAfter.IsZero() || time.Now().Before(s.notAfter))
+}
 
 // LeaseID is the held seat's id, or "" once it is lost or stopped.
 func (s *FloatingSession) LeaseID() string {

@@ -23,7 +23,7 @@ import (
 
 // Version is this SDK's version. The server records it (from the User-Agent)
 // for Analytics and SDK Health.
-const Version = "1.1.0"
+const Version = "1.2.0"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
@@ -52,6 +52,11 @@ type Options struct {
 	// OnNotice receives the server's signed "please upgrade the SDK" message,
 	// once per process. nil prints it to stderr (set LICERS_NO_NOTICE to silence).
 	OnNotice func(text string)
+	// LocalServer: APIURL is a customer's own Licers License Server. Only then
+	// is an answer signed by a license server's key accepted, and only for
+	// Validate, Lease and Heartbeat: usage credits, remote variables and update
+	// checks always need your account's signature.
+	LocalServer bool
 }
 
 // Client verifies license keys against a Licers server. Every answer it
@@ -66,6 +71,7 @@ type Client struct {
 	hwid       string
 	http       *http.Client
 	onNotice   func(string)
+	local      bool
 	filesMu    sync.Mutex
 	files      map[string]*serverFile
 }
@@ -110,6 +116,7 @@ func New(publicKey string, opts *Options) (*Client, error) {
 		hwid:       opts.HWID,
 		http:       &hc,
 		onNotice:   opts.OnNotice,
+		local:      opts.LocalServer,
 		files:      map[string]*serverFile{},
 	}, nil
 }
@@ -193,6 +200,8 @@ type Lease struct {
 	Interval  int64
 	SeatsUsed int64
 	SeatsMax  int64
+	// NotAfter: from a license server, when its server file ends. No seat lasts beyond it.
+	NotAfter string
 }
 
 // HeartbeatState is the outcome of one heartbeat.
@@ -378,7 +387,8 @@ func (c *Client) checkProduct(actual any) error {
 }
 
 // verifySigned checks parts|issued_at against the signature, then the nonce. Fails closed.
-func (c *Client) verifySigned(d reply, parts []any, n, what string) error {
+// fromServer: a local license server may answer this (Lease, Heartbeat).
+func (c *Client) verifySigned(d reply, parts []any, n, what string, fromServer bool) error {
 	if _, ok := d["signature"].(string); !ok {
 		return newErr(KindSignature, "%s response was not signed — refusing to trust it", what)
 	}
@@ -391,7 +401,7 @@ func (c *Client) verifySigned(d reply, parts []any, n, what string) error {
 		msg = append(msg, part(p))
 	}
 	msg = append(msg, strconv.FormatInt(issued, 10))
-	key, _, err := c.answerKey(d)
+	key, _, err := c.answerKey(d, fromServer)
 	if err != nil {
 		return err
 	}
@@ -467,7 +477,7 @@ func (c *Client) Validate(ctx context.Context, key string) (*ValidationResult, e
 	if !ok {
 		return nil, newErr(KindSignature, "Response has no usable timestamp")
 	}
-	akey, file, err := c.answerKey(d)
+	akey, file, err := c.answerKey(d, true)
 	if err != nil {
 		var le *Error
 		if errors.As(err, &le) && le.Kind == KindInvalidLicense {
@@ -604,7 +614,7 @@ func (c *Client) RecordUsage(ctx context.Context, key string, amount uint32) (*U
 	if got != int64(amount) {
 		return nil, newErr(KindSignature, "Usage response is for a different amount — refusing to trust it")
 	}
-	if err := c.verifySigned(d, []any{"pylicense.usage.v1", d["product_id"], hwid, amount, used, limitPart, n}, n, "Usage"); err != nil {
+	if err := c.verifySigned(d, []any{"pylicense.usage.v1", d["product_id"], hwid, amount, used, limitPart, n}, n, "Usage", false); err != nil {
 		return nil, err
 	}
 	if err := c.checkProduct(d["product_id"]); err != nil {
@@ -650,7 +660,7 @@ func (c *Client) variables(ctx context.Context, key string, names []string) (map
 		return nil, refusal(status, d, "Variables could not be fetched")
 	}
 	vb64 := d.str("vars_b64")
-	if err := c.verifySigned(d, []any{"pylicense.vars.v1", d["product_id"], hwid, vb64, n}, n, "Variables"); err != nil {
+	if err := c.verifySigned(d, []any{"pylicense.vars.v1", d["product_id"], hwid, vb64, n}, n, "Variables", false); err != nil {
 		return nil, err
 	}
 	if err := c.checkProduct(d["product_id"]); err != nil {
@@ -690,15 +700,17 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 		return nil, refusal(status, d, "Could not acquire a seat")
 	}
 	seats := d.object("seats")
-	if err := c.verifySigned(d, []any{"pylicense.lease.v1", d["product_id"], hwid, d["lease_id"], d["expires_at"], n, seats["used"], seats["max"]}, n, "Lease"); err != nil {
+	if err := c.verifySigned(d, []any{"pylicense.lease.v1", d["product_id"], hwid, d["lease_id"], d["expires_at"], n, seats["used"], seats["max"]}, n, "Lease", true); err != nil {
 		return nil, err
 	}
-	if _, file, err := c.answerKey(d); err != nil {
+	notAfter := ""
+	if _, file, err := c.answerKey(d, true); err != nil {
 		return nil, err
 	} else if file != nil {
 		if m, ok := seats.integer("max"); !ok || m > file.seats {
 			return nil, newErr(KindSignature, "The license server claims more seats than its file allows")
 		}
+		notAfter = isoDate(file.expiresAt)
 	}
 	if err := c.checkProduct(d["product_id"]); err != nil {
 		return nil, err
@@ -709,7 +721,7 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	}
 	used, _ := seats.integer("used")
 	seatsMax, _ := seats.integer("max")
-	return &Lease{LeaseID: d.str("lease_id"), ProductID: d.str("product_id"), ExpiresAt: d.str("expires_at"), Interval: interval, SeatsUsed: used, SeatsMax: seatsMax}, nil
+	return &Lease{LeaseID: d.str("lease_id"), ProductID: d.str("product_id"), ExpiresAt: d.str("expires_at"), Interval: interval, SeatsUsed: used, SeatsMax: seatsMax, NotAfter: notAfter}, nil
 }
 
 // Heartbeat renews a seat once. Unconfirmed (server unreachable) must never
@@ -726,10 +738,17 @@ func (c *Client) Heartbeat(ctx context.Context, leaseID string) (state Heartbeat
 	if status != 200 {
 		return Lost, ""
 	}
-	if c.verifySigned(d, []any{"pylicense.heartbeat.v1", leaseID, d["expires_at"], n}, n, "Heartbeat") != nil {
+	if c.verifySigned(d, []any{"pylicense.heartbeat.v1", leaseID, d["expires_at"], n}, n, "Heartbeat", true) != nil {
 		return Lost, ""
 	}
-	return Held, d.str("expires_at")
+	exp := d.str("expires_at")
+	// From a license server: never past the end of its signed file.
+	if _, file, err := c.answerKey(d, true); err == nil && file != nil {
+		if t, perr := time.Parse(time.RFC3339Nano, exp); perr != nil || t.Unix() > file.expiresAt {
+			exp = isoDate(file.expiresAt)
+		}
+	}
+	return Held, exp
 }
 
 // Release frees a seat. Idempotent; network errors are ignored.
@@ -759,7 +778,7 @@ func (c *Client) CheckUpdate(ctx context.Context, key, currentVersion, channel s
 			return nil, err
 		}
 	}
-	if err := c.verifySigned(d, []any{"pylicense.update.v1", d["product_id"], channel, d["update_available"], d["version"], d["filename"], size, n}, n, "Update check"); err != nil {
+	if err := c.verifySigned(d, []any{"pylicense.update.v1", d["product_id"], channel, d["update_available"], d["version"], d["filename"], size, n}, n, "Update check", false); err != nil {
 		return nil, err
 	}
 	if err := c.checkProduct(d["product_id"]); err != nil {

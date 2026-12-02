@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 var (
@@ -43,7 +44,7 @@ func lsClient(t *testing.T, mode, product string) *Client {
 		_ = json.Unmarshal(raw, &v)
 		accountPub = v["account_pub"].(string)
 	})
-	c, err := New(accountPub, &Options{APIURL: lsBase + "/m/" + mode, ProductID: product, HWID: "hw-1"})
+	c, err := New(accountPub, &Options{APIURL: lsBase + "/m/" + mode, ProductID: product, HWID: "hw-1", LocalServer: !strings.HasPrefix(mode, "cloud:")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +109,50 @@ func TestLicenseServerSeat(t *testing.T) {
 	s, err := c.StartSession(bg, "", nil)
 	if err != nil || !s.Active() {
 		t.Fatalf("session: %v", err)
+	}
+	s.Stop()
+}
+
+// Without Options.LocalServer a license server's answer is refused; with it, a
+// license server still can't vouch for credits, variables or updates.
+func TestLicenseServerScope(t *testing.T) {
+	lsClient(t, "ok", "prod-1") // start the stand-in
+	c, err := New(accountPub, &Options{APIURL: lsBase + "/m/ok", ProductID: "prod-1", HWID: "hw-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Validate(bg, ""); !errors.Is(err, ErrSignature) || !strings.Contains(err.Error(), "not set up") {
+		t.Fatalf("validate without LocalServer: %v", err)
+	}
+	if _, err := c.Lease(bg, ""); !errors.Is(err, ErrSignature) {
+		t.Fatalf("lease without LocalServer: %v", err)
+	}
+	ls := lsClient(t, "ok", "prod-1")
+	if _, err := ls.RecordUsage(bg, "", 1); !errors.Is(err, ErrSignature) || !strings.Contains(err.Error(), "cannot answer") {
+		t.Fatalf("usage from a license server: %v", err)
+	}
+	if _, err := ls.GetVariables(bg, ""); !errors.Is(err, ErrSignature) || !strings.Contains(err.Error(), "cannot answer") {
+		t.Fatalf("variables from a license server: %v", err)
+	}
+	if _, err := ls.CheckUpdate(bg, "", "1.0.0", "stable"); !errors.Is(err, ErrSignature) || !strings.Contains(err.Error(), "cannot answer") {
+		t.Fatalf("update from a license server: %v", err)
+	}
+}
+
+// A seat never outlives the license server's signed file.
+func TestLicenseServerSeatEndsWithFile(t *testing.T) {
+	c := lsClient(t, "shortfile", "prod-1")
+	l, err := c.Lease(bg, "")
+	if err != nil || l.NotAfter == "" {
+		t.Fatalf("lease: %v %+v", err, l)
+	}
+	s, err := c.StartSession(bg, "", nil)
+	if err != nil || !s.Active() {
+		t.Fatalf("session: %v", err)
+	}
+	time.Sleep(2600 * time.Millisecond)
+	if s.Active() {
+		t.Fatal("the seat outlived the server file")
 	}
 	s.Stop()
 }

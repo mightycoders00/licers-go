@@ -76,11 +76,18 @@ func (c *Client) serverFileOf(v any) (*serverFile, error) {
 }
 
 // answerKey is the key that must have signed this answer, and the server file
-// if a local license server sent it.
-func (c *Client) answerKey(d reply) (ed25519.PublicKey, *serverFile, error) {
+// if a local license server sent it. A license server's key counts only with
+// Options.LocalServer, and only for what a license server does (fromServer).
+func (c *Client) answerKey(d reply, fromServer bool) (ed25519.PublicKey, *serverFile, error) {
 	v, present := d["server_file"]
 	if !present || v == nil {
 		return c.key, nil, nil
+	}
+	if !c.local {
+		return nil, nil, newErr(KindSignature, "This answer came from a license server, but this client is not set up for one (Options.LocalServer)")
+	}
+	if !fromServer {
+		return nil, nil, newErr(KindSignature, "A license server cannot answer this: usage credits, remote variables and updates come from Licers itself")
 	}
 	f, err := c.serverFileOf(v)
 	if err != nil {
