@@ -23,7 +23,7 @@ import (
 
 // Version is this SDK's version. The server records it (from the User-Agent)
 // for Analytics and SDK Health.
-const Version = "1.2.0"
+const Version = "1.2.1"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"

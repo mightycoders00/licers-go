@@ -4,14 +4,22 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"os"
 	"strings"
 	"time"
 )
 
+// MaxLicenseFile is the largest .lic file (or text) accepted, in bytes.
+const MaxLicenseFile = 64 * 1024
+
 // OfflineLicense is the signed payload of a verified offline .lic file.
 type OfflineLicense struct {
-	Key       string
+	// Key is set by format 1 files only; format 2 leaves the key out.
+	Key string
+	// LicenseID and KeyHint (the key's last 4 characters): format 2.
+	LicenseID string
+	KeyHint   string
 	ProductID string
 	Customer  string
 	// ExpiresAt is in Unix seconds; 0 means it never expires.
@@ -51,7 +59,16 @@ func VerifyOfflineLicense(publicKey, tokenOrPath string, opts *OfflineOptions) (
 	token := tokenOrPath
 	if !strings.Contains(token, "\n") && len(token) < 4096 {
 		if st, err := os.Stat(token); err == nil && st.Mode().IsRegular() {
-			b, err := os.ReadFile(token)
+			// A license file is a few hundred bytes: a huge one is refused before it is read.
+			if st.Size() > MaxLicenseFile {
+				return nil, newErr(KindSignature, "License file is too large (64 KB at most)")
+			}
+			f, err := os.Open(token)
+			if err != nil {
+				return nil, newErr(KindSignature, "License file could not be read")
+			}
+			b, err := io.ReadAll(io.LimitReader(f, MaxLicenseFile+1))
+			f.Close()
 			if err != nil {
 				return nil, newErr(KindSignature, "License file could not be read")
 			}
@@ -59,6 +76,9 @@ func VerifyOfflineLicense(publicKey, tokenOrPath string, opts *OfflineOptions) (
 		}
 	}
 	token = strings.TrimSpace(token)
+	if len(token) > MaxLicenseFile {
+		return nil, newErr(KindSignature, "License file is too large (64 KB at most)")
+	}
 	bad := func() error { return newErr(KindSignature, "Invalid or tampered license file") }
 
 	parts := strings.Split(token, ".")
@@ -120,7 +140,7 @@ func VerifyOfflineLicense(publicKey, tokenOrPath string, opts *OfflineOptions) (
 		features = map[string]any{}
 	}
 	return &OfflineLicense{
-		Key: d.str("key"), ProductID: d.str("product_id"), Customer: d.str("customer"), ExpiresAt: expires,
+		Key: d.str("key"), LicenseID: d.str("license_id"), KeyHint: d.str("key_hint"), ProductID: d.str("product_id"), Customer: d.str("customer"), ExpiresAt: expires,
 		HWID: d.str("hwid"), OSLock: d.str("os_lock"), Features: features, Raw: data,
 	}, nil
 }

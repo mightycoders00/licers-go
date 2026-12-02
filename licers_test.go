@@ -431,3 +431,13 @@ func TestConfigErrors(t *testing.T) {
 		t.Fatal("errors.Is semantics")
 	}
 }
+
+func TestOfflineHugeFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "huge.lic")
+	if err := os.WriteFile(p, []byte(strings.Repeat("A", 70*1024)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyOfflineLicense(kitPub, p, nil); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("huge file: %v", err)
+	}
+}
