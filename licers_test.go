@@ -217,6 +217,14 @@ func TestContextCancel(t *testing.T) {
 	}
 }
 
+func TestUsageOpID(t *testing.T) {
+	if _, err := client(t, "needop").RecordUsageOp(ctx, "K", 1, "export-0001"); err != nil {
+		t.Fatalf("op_id not sent: %v", err)
+	}
+	_, err := client(t, "needop").RecordUsageOp(ctx, "K", 1, "bad id")
+	wantKind(t, err, ErrConfig, "malformed op_id")
+}
+
 func TestUsageCredits(t *testing.T) {
 	u, err := client(t, "ok").RecordUsage(ctx, "K", 1)
 	if err != nil || u.Used != 38 || *u.Limit != 100 || *u.Remaining() != 62 || u.Spent != 1 {
@@ -336,6 +344,29 @@ func TestUpdateCheck(t *testing.T) {
 	}
 	_, err = client(t, "forged").CheckUpdate(ctx, "K", "1.0.0", "stable")
 	wantKind(t, err, ErrSignature, "forged update")
+	// v2: the file's SHA-256 is signed; VerifyDownload checks the file against it.
+	if u.SHA256 != "96ce83d4c1d754b3b365f6f9198b9349895e763c5373db70e209ea57f1817948" {
+		t.Fatalf("sha256 %q", u.SHA256)
+	}
+	f := filepath.Join(t.TempDir(), "app.zip")
+	_ = os.WriteFile(f, []byte("licers release file\n"), 0o600)
+	if err := VerifyDownload(u, f); err != nil {
+		t.Fatalf("good file: %v", err)
+	}
+	_ = os.WriteFile(f, []byte("changed"), 0o600)
+	wantKind(t, VerifyDownload(u, f), ErrSignature, "changed file")
+	_, err = client(t, "forgedsha").CheckUpdate(ctx, "K", "1.0.0", "stable")
+	wantKind(t, err, ErrSignature, "forged sha256")
+	ns, err := client(t, "nosha").CheckUpdate(ctx, "K", "1.0.0", "stable")
+	if err != nil || ns.SHA256 != "" {
+		t.Fatalf("nosha %v %+v", err, ns)
+	}
+	wantKind(t, VerifyDownload(ns, f), ErrSignature, "no sha256")
+	_, err = client(t, "nov2").CheckUpdate(ctx, "K", "1.0.0", "stable")
+	wantKind(t, err, ErrSignature, "an answer without signature_v2")
+	if _, err := client(t, "needhwid").CheckUpdate(ctx, "K", "1.0.0", "stable"); err != nil {
+		t.Fatalf("the device id was not sent: %v", err)
+	}
 }
 
 func TestOfflineLicense(t *testing.T) {
@@ -440,4 +471,26 @@ func TestOfflineHugeFile(t *testing.T) {
 	if _, err := VerifyOfflineLicense(kitPub, p, nil); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("huge file: %v", err)
 	}
+}
+
+// A 429 on any call is a rate limit (matches ErrNetwork), never "invalid".
+func TestRateLimitedEverywhere(t *testing.T) {
+	c := client(t, "busy")
+	_, err := c.Validate(ctx, "K")
+	wantKind(t, err, ErrRateLimited, "validate")
+	if le := err.(*Error); le.Status != 429 || le.RetryAfter != 7 || !IsNetwork(err) || IsRefusal(err) {
+		t.Fatalf("validate: %+v", le)
+	}
+	_, err = c.RecordUsage(ctx, "K", 1)
+	wantKind(t, err, ErrRateLimited, "usage")
+	_, err = c.GetVariables(ctx, "K")
+	wantKind(t, err, ErrRateLimited, "variables")
+	_, err = c.CheckUpdate(ctx, "K", "1.0.0", "stable")
+	wantKind(t, err, ErrRateLimited, "update")
+}
+
+// An answer over 1 MB is refused.
+func TestHugeReplyRefused(t *testing.T) {
+	_, err := client(t, "huge").Validate(ctx, "K")
+	wantKind(t, err, ErrProtocol, "huge")
 }

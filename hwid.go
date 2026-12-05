@@ -1,6 +1,7 @@
 package licers
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -47,8 +49,12 @@ func DetectOS() string {
 	return ""
 }
 
+// run starts a system tool by its full path (never whatever is first on PATH)
+// and gives it 5 seconds: a hung tool must not hang the app's start.
 func run(name string, args ...string) (string, bool) {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	hideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil && len(out) == 0 {
@@ -60,7 +66,7 @@ func run(name string, args ...string) (string, bool) {
 func osMachineID() (string, bool) {
 	switch runtime.GOOS {
 	case "windows":
-		out, ok := run("reg", "query", `HKLM\SOFTWARE\Microsoft\Cryptography`, "/v", "MachineGuid", "/reg:64")
+		out, ok := run(filepath.Join(systemRoot(), "System32", "reg.exe"), "query", `HKLM\SOFTWARE\Microsoft\Cryptography`, "/v", "MachineGuid", "/reg:64")
 		if !ok {
 			return "", false
 		}
@@ -75,7 +81,7 @@ func osMachineID() (string, bool) {
 		}
 		return "", false
 	case "darwin":
-		out, ok := run("ioreg", "-rd1", "-c", "IOPlatformExpertDevice")
+		out, ok := run("/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice")
 		if !ok {
 			return "", false
 		}
@@ -146,8 +152,9 @@ func storedID() string {
 	buf := make([]byte, 16)
 	_, _ = rand.Read(buf)
 	fresh := hex.EncodeToString(buf)
-	_ = os.MkdirAll(dir, 0o755)
-	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	_ = os.MkdirAll(dir, 0o700)
+	// Readable by this user only: not a secret, but a stable machine identifier.
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if id, ok := read(); ok {
 			return id
@@ -157,4 +164,11 @@ func storedID() string {
 	_, _ = f.WriteString(fresh)
 	_ = f.Close()
 	return fresh
+}
+
+func systemRoot() string {
+	if r := os.Getenv("SystemRoot"); r != "" && filepath.IsAbs(r) {
+		return r
+	}
+	return `C:\Windows`
 }

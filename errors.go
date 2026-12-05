@@ -38,6 +38,10 @@ const (
 	KindSignInDenied
 	// KindSignInExpired: the sign-in code ran out before it was approved.
 	KindSignInExpired
+	// KindRateLimited: the server asked to slow down (HTTP 429). Not a verdict
+	// on the key; errors.Is(err, ErrNetwork) is true for it, so retries and a
+	// grace period cover it. Error.RetryAfter is the wait it asked for.
+	KindRateLimited
 )
 
 func (k Kind) String() string {
@@ -68,6 +72,8 @@ func (k Kind) String() string {
 		return "signin_denied"
 	case KindSignInExpired:
 		return "signin_expired"
+	case KindRateLimited:
+		return "rate_limited"
 	}
 	return "unknown"
 }
@@ -83,6 +89,8 @@ type Error struct {
 	// Reported is the balance the server sent with KindUsageExceeded. It is not
 	// signed: fine for a message, never for a decision.
 	Reported *Usage
+	// RetryAfter is the wait in seconds a KindRateLimited answer asked for, or 0.
+	RetryAfter int
 	// Err is the underlying transport error, if any.
 	Err error
 }
@@ -90,10 +98,15 @@ type Error struct {
 func (e *Error) Error() string { return e.Message }
 func (e *Error) Unwrap() error { return e.Err }
 
-// Is makes errors.Is(err, licers.ErrSignature) and friends work.
+// Is makes errors.Is(err, licers.ErrSignature) and friends work. ErrNetwork
+// also matches a server failure (5xx) and a rate limit (429): none of them is
+// a verdict on the key, and all call for a retry or the grace period.
 func (e *Error) Is(target error) bool {
 	t, ok := target.(*Error)
-	return ok && t.Message == "" && t.Kind == e.Kind
+	if !ok || t.Message != "" {
+		return false
+	}
+	return t.Kind == e.Kind || (t.Kind == KindNetwork && (e.Kind == KindServer || e.Kind == KindRateLimited))
 }
 
 // Targets for errors.Is.
@@ -111,6 +124,7 @@ var (
 	ErrSignIn          = &Error{Kind: KindSignIn}
 	ErrSignInDenied    = &Error{Kind: KindSignInDenied}
 	ErrSignInExpired   = &Error{Kind: KindSignInExpired}
+	ErrRateLimited     = &Error{Kind: KindRateLimited}
 )
 
 // IsNetwork reports problems reaching the server (offline, 5xx): the cases

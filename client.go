@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,13 +26,15 @@ import (
 
 // Version is this SDK's version. The server records it (from the User-Agent)
 // for Analytics and SDK Health.
-const Version = "1.2.1"
+var opIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
+
+const Version = "1.3.0"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
 
 // Replies larger than this are refused; real ones are a few KB.
-const maxReply = 4 << 20
+const maxReply = 1 << 20
 
 // Options configures a Client. The zero value works.
 type Options struct {
@@ -228,8 +233,11 @@ type UpdateInfo struct {
 	ProductID       string
 	Filename        string
 	Size            int64
+	// SHA256 is the file's SHA-256 (hex), signed; "" when the seller gave none.
+	// Check a download with VerifyDownload before running it.
+	SHA256 string
 	// DownloadURL is NOT covered by the signature: check it is HTTPS on a host
-	// you expect, and verify the file against a hash you ship.
+	// you expect, then VerifyDownload the file.
 	DownloadURL string
 	// Notes are NOT covered by the signature.
 	Notes string
@@ -302,7 +310,9 @@ func decodeJSON(b []byte, into any) error {
 	if err := dec.Decode(into); err != nil {
 		return err
 	}
-	if dec.More() {
+	// Exactly one JSON value: anything after it (even a second object) is refused.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
 		return errors.New("trailing data")
 	}
 	return nil
@@ -348,6 +358,15 @@ func (c *Client) post(ctx context.Context, path string, body map[string]any) (in
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
+	if status == 429 {
+		// Throttled is not refused: a busy server must not tell a paying
+		// customer the key is invalid. Matches ErrNetwork (retry, grace).
+		ra, _ := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
+		if ra < 0 {
+			ra = 0
+		}
+		return status, nil, &Error{Kind: KindRateLimited, Status: status, RetryAfter: ra, Message: "The license server is busy (HTTP 429). Try again shortly."}
+	}
 	if status >= 500 {
 		return status, nil, &Error{Kind: KindServer, Status: status, Message: fmt.Sprintf("The license server had an error (HTTP %d)", status)}
 	}
@@ -572,9 +591,23 @@ func (c *Client) validateUsage(d reply, product, hwid, n string, issued int64) *
 // aren't enough. The device must have been validated first. Never retried: a
 // network failure can come after the server took the credits.
 func (c *Client) RecordUsage(ctx context.Context, key string, amount uint32) (*Usage, error) {
+	return c.RecordUsageOp(ctx, key, amount, "")
+}
+
+// RecordUsageOp is RecordUsage with an operation id (8-64 letters, digits or
+// . _ : -). Send the same id again after a network error: the server charges
+// the operation once and answers the retry with the first result.
+func (c *Client) RecordUsageOp(ctx context.Context, key string, amount uint32, opID string) (*Usage, error) {
+	if opID != "" && !opIDPattern.MatchString(opID) {
+		return nil, newErr(KindConfig, "opID must be 8-64 letters, digits or . _ : -")
+	}
 	hwid := c.device()
 	n := newNonce()
-	status, d, err := c.post(ctx, "/api/v1/usage", keyBody(key, map[string]any{"hwid": hwid, "amount": amount, "nonce": n}))
+	body := map[string]any{"hwid": hwid, "amount": amount, "nonce": n}
+	if opID != "" {
+		body["op_id"] = opID
+	}
+	status, d, err := c.post(ctx, "/api/v1/usage", keyBody(key, body))
 	if err != nil {
 		return nil, err
 	}
@@ -685,7 +718,7 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	// The server caps hwid at 200 characters before signing; cap it the same way.
 	hwid := truncateRunes(c.device(), 200)
 	n := newNonce()
-	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n})
+	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n, "platform": platformString()})
 	if c.productID != "" {
 		body["product_id"] = c.productID
 	}
@@ -759,13 +792,15 @@ func (c *Client) Release(ctx context.Context, leaseID string) {
 // ---- updates --------------------------------------------------------------------
 
 // CheckUpdate asks whether a newer build is out. The answer is signed,
-// including "no update"; DownloadURL and Notes are not. channel "" = "stable".
+// including "no update", and so is the file's SHA-256; DownloadURL and Notes
+// are not. channel "" = "stable". Check a download with VerifyDownload.
 func (c *Client) CheckUpdate(ctx context.Context, key, currentVersion, channel string) (*UpdateInfo, error) {
 	if channel == "" {
 		channel = "stable"
 	}
 	n := newNonce()
-	status, d, err := c.post(ctx, "/api/v1/update", keyBody(key, map[string]any{"current_version": currentVersion, "channel": channel, "nonce": n}))
+	// The device id too: the seller's device blocklist applies to updates.
+	status, d, err := c.post(ctx, "/api/v1/update", keyBody(key, map[string]any{"current_version": currentVersion, "channel": channel, "nonce": n, "hwid": c.device()}))
 	if err != nil {
 		return nil, err
 	}
@@ -784,11 +819,58 @@ func (c *Client) CheckUpdate(ctx context.Context, key, currentVersion, channel s
 	if err := c.checkProduct(d["product_id"]); err != nil {
 		return nil, err
 	}
+	// Version 2 of the signature also covers the file's SHA-256.
+	sum := ""
+	// Every Licers answer carries it: without it the file can't be checked.
+	if _, ok := d["signature_v2"].(string); !ok {
+		return nil, newErr(KindSignature, "The update answer has no file signature (signature_v2); it is not trusted")
+	}
+	{
+		v2 := reply{}
+		for k, v := range d {
+			v2[k] = v
+		}
+		v2["signature"], v2["issued_at"] = d["signature_v2"], d["issued_at_v2"]
+		if err := c.verifySigned(v2, []any{"pylicense.update.v2", d["product_id"], channel, d["update_available"], d["version"], d["filename"], size, d.str("sha256"), n}, n, "Update check", false); err != nil {
+			return nil, err
+		}
+		if s := d.str("sha256"); len(s) == 64 {
+			if _, err := hex.DecodeString(s); err == nil {
+				sum = s
+			}
+		}
+	}
 	available, _ := d["update_available"].(bool)
 	return &UpdateInfo{
 		UpdateAvailable: available, Version: d.str("version"), Channel: channel, ProductID: d.str("product_id"),
-		Filename: d.str("filename"), Size: size, DownloadURL: d.str("download_url"), Notes: d.str("notes"),
+		Filename: d.str("filename"), Size: size, SHA256: sum, DownloadURL: d.str("download_url"), Notes: d.str("notes"),
 	}, nil
+}
+
+// VerifyDownload returns an error unless the file at path is exactly the release
+// the seller published: its SHA-256 must match the signed one. A release without
+// a SHA-256 is refused. Call it before running or installing the file.
+func VerifyDownload(u *UpdateInfo, path string) error {
+	if u == nil || u.SHA256 == "" {
+		return newErr(KindSignature, "This release has no signed SHA-256, so the download can't be checked")
+	}
+	want, err := hex.DecodeString(u.SHA256)
+	if err != nil {
+		return newErr(KindSignature, "This release has no usable SHA-256")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(h.Sum(nil), want) != 1 {
+		return newErr(KindSignature, "The downloaded file is not the release the seller published")
+	}
+	return nil
 }
 
 // ---- helpers ----------------------------------------------------------------------
