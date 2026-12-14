@@ -46,7 +46,15 @@ func TestMain(m *testing.M) {
 	kitBase = "http://127.0.0.1:" + strings.TrimSpace(strings.TrimPrefix(line, "PORT "))
 	kitPub = getJSON("/pub")["public_key"].(string)
 	os.Unsetenv("LICERS_NO_NOTICE")
+	// What the SDK remembers (device id, offline clock, returned files) stays
+	// in a temporary folder, never in the profile of whoever runs the tests.
+	state, err := os.MkdirTemp("", "licers-go-state-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("LICERS_HWID_DIR", state)
 	code := m.Run()
+	os.RemoveAll(state)
 	stdin.Close()
 	_ = cmd.Wait()
 	os.Exit(code)
@@ -187,6 +195,9 @@ func TestValidateTransportCases(t *testing.T) {
 	}
 	_, err = client(t, "html").Validate(ctx, "K")
 	wantKind(t, err, ErrProtocol, "html")
+	// A 200 with no body is a cut-off answer, never "not valid".
+	_, err = client(t, "empty200").Validate(ctx, "K")
+	wantKind(t, err, ErrProtocol, "empty200")
 
 	dead, _ := New(kitPub, &Options{APIURL: "http://127.0.0.1:9", Timeout: 2 * time.Second, HWID: "x"})
 	_, err = dead.Validate(ctx, "K")
@@ -218,6 +229,12 @@ func TestContextCancel(t *testing.T) {
 }
 
 func TestUsageOpID(t *testing.T) {
+	if u, err := client(t, "dupop").RecordUsageOp(ctx, "K", 5, "export-0001"); err != nil || u.Spent != 0 || u.Used != 38 {
+		t.Fatalf("a repeated op_id spends nothing: %+v %v", u, err)
+	}
+	if u, err := client(t, "ok").RecordUsageOp(ctx, "K", 5, "export-0001"); err != nil || u.Spent != 5 {
+		t.Fatalf("a first op_id spends its amount: %+v %v", u, err)
+	}
 	if _, err := client(t, "needop").RecordUsageOp(ctx, "K", 1, "export-0001"); err != nil {
 		t.Fatalf("op_id not sent: %v", err)
 	}
@@ -487,10 +504,60 @@ func TestRateLimitedEverywhere(t *testing.T) {
 	wantKind(t, err, ErrRateLimited, "variables")
 	_, err = c.CheckUpdate(ctx, "K", "1.0.0", "stable")
 	wantKind(t, err, ErrRateLimited, "update")
+	// The seller's monthly quota: still a rate limit, with the seller's text and the code.
+	_, err = client(t, "quota").Validate(ctx, "K")
+	wantKind(t, err, ErrRateLimited, "quota")
+	if le := err.(*Error); le.Code != "quota_exceeded" || le.Message != "Seller quota text" {
+		t.Fatalf("quota: %+v", le)
+	}
 }
 
 // An answer over 1 MB is refused.
 func TestHugeReplyRefused(t *testing.T) {
 	_, err := client(t, "huge").Validate(ctx, "K")
 	wantKind(t, err, ErrProtocol, "huge")
+}
+
+// A 250-character device id is sent whole on seats and deactivation, as on
+// validate (it was cut to 200: another device, and a different signed id).
+func TestLongDeviceIDSentWhole(t *testing.T) {
+	long := func(o *Options) { o.HWID = strings.Repeat("d", 250) }
+	if _, err := client(t, "hwid250", long).Deactivate(ctx, "K"); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+	if _, err := client(t, "hwid250", long).Lease(ctx, "K"); err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+}
+
+// Deactivate: the key and this device go to the server; refusals carry its code.
+func TestDeactivate(t *testing.T) {
+	left, err := client(t, "ok").Deactivate(ctx, "K")
+	if err != nil || left != 2 {
+		t.Fatalf("deactivate: %d %v", left, err)
+	}
+	for _, sc := range []struct{ scenario, code string }{{"notbound", "not_activated"}, {"limit", "deactivation_limit"}, {"off", "deactivation_off"}} {
+		_, err := client(t, sc.scenario).Deactivate(ctx, "K")
+		wantKind(t, err, ErrInvalidLicense, sc.scenario)
+		if le := err.(*Error); le.Code != sc.code || le.Message == "" {
+			t.Fatalf("%s: %+v", sc.scenario, le)
+		}
+	}
+	_, err = client(t, "busy").Deactivate(ctx, "K")
+	wantKind(t, err, ErrRateLimited, "busy")
+	if IsRefusal(err) {
+		t.Fatal("a rate limit is not a refusal")
+	}
+}
+
+// The product is sent on every call, so the server refuses another product's key
+// before it spends credits or answers (the pinned scenario refuses as it does).
+func TestProductSentOnEveryCall(t *testing.T) {
+	c := client(t, "pinned", func(o *Options) { o.ProductID = "prod_B" })
+	_, err := c.RecordUsage(ctx, "K", 1)
+	wantKind(t, err, ErrInvalidLicense, "usage refused by the server")
+	_, err = c.GetVariables(ctx, "K")
+	wantKind(t, err, ErrInvalidLicense, "variables refused by the server")
+	_, err = c.CheckUpdate(ctx, "K", "1.0.0", "stable")
+	wantKind(t, err, ErrInvalidLicense, "update refused by the server")
 }

@@ -43,7 +43,7 @@ func DetectOS() string {
 		return "macos"
 	case "windows":
 		return "windows"
-	case "linux", "android":
+	case "linux": // Android is not Linux for an OS lock (as in the Kotlin SDK and the API)
 		return "linux"
 	}
 	return ""

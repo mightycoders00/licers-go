@@ -91,6 +91,9 @@ type Error struct {
 	Reported *Usage
 	// RetryAfter is the wait in seconds a KindRateLimited answer asked for, or 0.
 	RetryAfter int
+	// Code is the server's reason, when it gave one (Deactivate: "invalid_key",
+	// "not_activated", "deactivation_off", "deactivation_limit").
+	Code string
 	// Err is the underlying transport error, if any.
 	Err error
 }

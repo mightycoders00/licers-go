@@ -28,7 +28,7 @@ import (
 // for Analytics and SDK Health.
 var opIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
 
-const Version = "1.3.0"
+const Version = "1.4.0"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
@@ -365,6 +365,10 @@ func (c *Client) post(ctx context.Context, path string, body map[string]any) (in
 		if ra < 0 {
 			ra = 0
 		}
+		// The seller's quota text, when that is the reason, is kept (Code "quota_exceeded").
+		if q, _ := quotaRefusal(resp.Body); q != "" {
+			return status, nil, &Error{Kind: KindRateLimited, Status: status, RetryAfter: ra, Code: "quota_exceeded", Message: q}
+		}
 		return status, nil, &Error{Kind: KindRateLimited, Status: status, RetryAfter: ra, Message: "The license server is busy (HTTP 429). Try again shortly."}
 	}
 	if status >= 500 {
@@ -380,7 +384,11 @@ func (c *Client) post(ctx context.Context, path string, body map[string]any) (in
 	if len(text) > maxReply {
 		return status, nil, newErr(KindProtocol, "Server sent an oversized response (HTTP %d)", status)
 	}
+	// A 200 always carries a body: an empty one is a cut-off answer, not a verdict.
 	if len(bytes.TrimSpace(text)) == 0 {
+		if status == 200 {
+			return status, nil, newErr(KindProtocol, "The license server sent an empty answer (HTTP 200)")
+		}
 		return status, reply{}, nil
 	}
 	var v any
@@ -607,7 +615,7 @@ func (c *Client) RecordUsageOp(ctx context.Context, key string, amount uint32, o
 	if opID != "" {
 		body["op_id"] = opID
 	}
-	status, d, err := c.post(ctx, "/api/v1/usage", keyBody(key, body))
+	status, d, err := c.post(ctx, "/api/v1/usage", c.pin(keyBody(key, body)))
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +661,11 @@ func (c *Client) RecordUsageOp(ctx context.Context, key string, amount uint32, o
 	if err := c.checkProduct(d["product_id"]); err != nil {
 		return nil, err
 	}
-	return &Usage{Used: used, Limit: limit, Reset: d.str("reset"), ResetsAt: d.str("resets_at"), Spent: int64(amount)}, nil
+	spent := int64(amount)
+	if dup, _ := d["duplicate"].(bool); dup {
+		spent = 0 // a retry with the same opID: charged by the earlier call
+	}
+	return &Usage{Used: used, Limit: limit, Reset: d.str("reset"), ResetsAt: d.str("resets_at"), Spent: spent}, nil
 }
 
 // GetUsage reads the balance without spending anything.
@@ -681,7 +693,7 @@ func (c *Client) GetVariable(ctx context.Context, key, name string) (value strin
 func (c *Client) variables(ctx context.Context, key string, names []string) (map[string]string, error) {
 	hwid := c.device()
 	n := newNonce()
-	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n})
+	body := c.pin(keyBody(key, map[string]any{"hwid": hwid, "nonce": n}))
 	if names != nil {
 		body["names"] = names
 	}
@@ -712,11 +724,20 @@ func (c *Client) variables(ctx context.Context, key string, names []string) (map
 
 // ---- floating seats -------------------------------------------------------------
 
+// pin names this app's product in a request, so the server refuses a key for
+// another product before it spends, binds or answers anything.
+func (c *Client) pin(body map[string]any) map[string]any {
+	if c.productID != "" {
+		body["product_id"] = c.productID
+	}
+	return body
+}
+
 // Lease reserves a concurrent seat; ErrSeatUnavailable when every seat is taken.
 // Most apps want StartSession, which also heartbeats and releases it.
 func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
-	// The server caps hwid at 200 characters before signing; cap it the same way.
-	hwid := truncateRunes(c.device(), 200)
+	// The same 256 characters the server takes everywhere: the device that was bound.
+	hwid := truncateRunes(c.device(), 256)
 	n := newNonce()
 	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n, "platform": platformString()})
 	if c.productID != "" {
@@ -755,6 +776,33 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	used, _ := seats.integer("used")
 	seatsMax, _ := seats.integer("max")
 	return &Lease{LeaseID: d.str("lease_id"), ProductID: d.str("product_id"), ExpiresAt: d.str("expires_at"), Interval: interval, SeatsUsed: used, SeatsMax: seatsMax, NotAfter: notAfter}, nil
+}
+
+// Deactivate frees this device's place on the key ("Deactivate this computer"),
+// so the customer can use the key on another computer. It returns how many
+// more the key may deactivate in the seller's 30-day allowance (shared with the
+// customer portal). A refusal is ErrInvalidLicense with Error.Code
+// "invalid_key", "not_activated" (this computer is not on the key),
+// "deactivation_off" or "deactivation_limit" (the seller's rules; the message
+// says whom to contact). ErrNetwork (also a rate limit) when the server could
+// not be reached: the computer may still be activated. Forget the key on this
+// device after a success.
+func (c *Client) Deactivate(ctx context.Context, key string) (removalsLeft int, err error) {
+	body := keyBody(key, map[string]any{"hwid": truncateRunes(c.device(), 256)})
+	if c.productID != "" {
+		body["product_id"] = c.productID
+	}
+	status, d, err := c.post(ctx, "/api/v1/deactivate", body)
+	if err != nil {
+		return 0, err
+	}
+	if status != 200 || d["deactivated"] != true {
+		e := refusal(status, d, "The computer could not be deactivated")
+		e.Code = d.str("code")
+		return 0, e
+	}
+	left, _ := d.integer("removals_left")
+	return int(left), nil
 }
 
 // Heartbeat renews a seat once. Unconfirmed (server unreachable) must never
@@ -800,7 +848,7 @@ func (c *Client) CheckUpdate(ctx context.Context, key, currentVersion, channel s
 	}
 	n := newNonce()
 	// The device id too: the seller's device blocklist applies to updates.
-	status, d, err := c.post(ctx, "/api/v1/update", keyBody(key, map[string]any{"current_version": currentVersion, "channel": channel, "nonce": n, "hwid": c.device()}))
+	status, d, err := c.post(ctx, "/api/v1/update", c.pin(keyBody(key, map[string]any{"current_version": currentVersion, "channel": channel, "nonce": n, "hwid": c.device()})))
 	if err != nil {
 		return nil, err
 	}
@@ -893,4 +941,24 @@ func platformString() string {
 		arch = runtime.GOARCH
 	}
 	return osName + " " + arch
+}
+
+// quotaRefusal is the seller's message of a 429 that says the monthly quota is
+// used up, or "" for a plain "busy".
+func quotaRefusal(body io.Reader) (string, error) {
+	text, err := io.ReadAll(io.LimitReader(body, 64*1024))
+	if err != nil {
+		return "", err
+	}
+	var q struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(text, &q) != nil || q.Code != "quota_exceeded" || strings.TrimSpace(q.Error) == "" {
+		return "", nil
+	}
+	if r := []rune(q.Error); len(r) > 500 {
+		return string(r[:500]), nil
+	}
+	return q.Error, nil
 }

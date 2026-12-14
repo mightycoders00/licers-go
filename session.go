@@ -21,9 +21,10 @@ type FloatingSession struct {
 	SeatsUsed int64
 	SeatsMax  int64
 
-	mu      sync.Mutex
-	leaseID string
-	lost    string
+	mu       sync.Mutex
+	leaseID  string
+	lost     string
+	deadline time.Time // signed end plus the grace; Active is false after it
 	// notAfter: from a license server, when its server file ends. Nothing (not
 	// even the grace for a lost connection) runs past it.
 	notAfter time.Time
@@ -68,7 +69,8 @@ func plan(expiresAt string, interval time.Duration, prevDeadline time.Time) (tim
 	}
 	remaining := exp.Sub(now)
 	if remaining <= 0 {
-		return now.Add(sessionGrace), interval
+		// The grace runs from the signed end: a lease already past it gets what is left.
+		return now.Add(remaining + sessionGrace), interval
 	}
 	if half := remaining / 2; half < interval {
 		interval = half
@@ -81,7 +83,10 @@ func plan(expiresAt string, interval time.Duration, prevDeadline time.Time) (tim
 
 func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 	defer close(s.done)
-	deadline, interval := plan(lease.ExpiresAt, time.Duration(lease.Interval)*time.Second, time.Time{})
+	// The server's advice stays the base: a cadence shortened once (a lease near
+	// its end) is not taken as the new advice.
+	advised := time.Duration(lease.Interval) * time.Second
+	deadline, interval := plan(lease.ExpiresAt, advised, time.Time{})
 	capped := func() {
 		if s.notAfter.IsZero() {
 			return
@@ -97,6 +102,7 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 		}
 	}
 	capped()
+	s.setDeadline(deadline)
 	lose := func(reason string) {
 		s.mu.Lock()
 		s.leaseID, s.lost = "", reason
@@ -141,8 +147,9 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 			lose("The license server ended this session.")
 			return
 		case Held:
-			deadline, interval = plan(exp, interval, deadline)
+			deadline, interval = plan(exp, advised, deadline)
 			capped()
+			s.setDeadline(deadline)
 		case Unconfirmed:
 			if time.Now().After(deadline) {
 				lose("Lost contact with the license server and the seat has expired.")
@@ -152,9 +159,20 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 	}
 }
 
-// Active is true while the seat is held. No network call.
+// Active is true while the seat is held: never past its signed end plus the
+// grace, even while a heartbeat is still waiting for an answer. No network call.
 func (s *FloatingSession) Active() bool {
-	return s.LeaseID() != "" && (s.notAfter.IsZero() || time.Now().Before(s.notAfter))
+	s.mu.Lock()
+	held, deadline := s.leaseID != "", s.deadline
+	s.mu.Unlock()
+	now := time.Now()
+	return held && (deadline.IsZero() || !now.After(deadline)) && (s.notAfter.IsZero() || now.Before(s.notAfter))
+}
+
+func (s *FloatingSession) setDeadline(d time.Time) {
+	s.mu.Lock()
+	s.deadline = d
+	s.mu.Unlock()
 }
 
 // LeaseID is the held seat's id, or "" once it is lost or stopped.

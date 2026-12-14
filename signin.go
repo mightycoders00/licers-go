@@ -106,8 +106,15 @@ func (c *Client) SignIn(ctx context.Context, onCode func(s *SignIn)) (string, er
 
 // SignOut ends a sign-in on the server. Forget the token yourself too.
 func (c *Client) SignOut(ctx context.Context, token string) error {
-	_, _, err := c.post(ctx, "/api/v1/signout", map[string]any{"token": token})
-	return err
+	status, d, err := c.post(ctx, "/api/v1/signout", map[string]any{"token": token})
+	if err != nil {
+		return err
+	}
+	// Only a confirmed sign-out counts (a refusal is not reported as done).
+	if st, _ := d["status"].(string); status != 200 || st != "signed_out" {
+		return &Error{Kind: KindSignIn, Status: status, Message: errorOr(d, "The server did not confirm the sign-out")}
+	}
+	return nil
 }
 
 // Check asks once: the token when approved, else "". Errors are ErrSignInDenied
@@ -133,7 +140,8 @@ func (s *SignIn) Check(ctx context.Context) (string, error) {
 	case "expired":
 		return "", &Error{Kind: KindSignInExpired, Message: errorOr(d, "The sign-in code ran out")}
 	case "slow_down":
-		if iv, ok := d.integer("interval"); ok && time.Duration(iv)*time.Second > s.interval {
+		// At most a minute between asks (a huge number would also overflow).
+		if iv, ok := d.integer("interval"); ok && iv > 0 && iv <= 60 && time.Duration(iv)*time.Second > s.interval {
 			s.interval = time.Duration(iv) * time.Second
 		} else {
 			s.interval += 2 * time.Second
@@ -144,12 +152,27 @@ func (s *SignIn) Check(ctx context.Context) (string, error) {
 
 // Wait polls until approved and returns the token. Network trouble is retried
 // until the code runs out or ctx ends.
+// waitFor is the pause before the next ask: never past the time the sign-in has left.
+func (s *SignIn) waitFor() time.Duration {
+	w := s.interval
+	if w > time.Minute {
+		w = time.Minute
+	}
+	if left := time.Until(s.deadline); left < w {
+		w = left
+	}
+	if w < 0 {
+		w = 0
+	}
+	return w
+}
+
 func (s *SignIn) Wait(ctx context.Context) (string, error) {
 	for {
 		select {
 		case <-ctx.Done():
 			return "", &Error{Kind: KindSignInExpired, Message: "Stopped waiting for the sign-in to be approved", Err: ctx.Err()}
-		case <-time.After(s.interval):
+		case <-time.After(s.waitFor()):
 		}
 		t, err := s.Check(ctx)
 		if t != "" {

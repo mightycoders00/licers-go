@@ -50,7 +50,8 @@ func (c *Client) serverFileOf(v any) (*serverFile, error) {
 		v, ok := d.integer("v")
 		seats, ok2 := d.integer("seats")
 		exp, ok3 := d.integer("expires_at")
-		if !ok || v != 1 || !ok2 || !ok3 || d.str("server_pub") == "" {
+		// The same rules as the license server's own reader (sdks/server/format.go).
+		if !ok || v != 1 || !ok2 || !ok3 || seats < 1 || exp <= 0 || part(d["product_id"]) == "" || d.str("server_pub") == "" {
 			return nil, damaged
 		}
 		pub, err := base64.StdEncoding.DecodeString(d.str("server_pub"))

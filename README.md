@@ -166,6 +166,55 @@ func main() {
 - The expiry uses the computer’s own clock.
 - A blank device id makes a file that works on any computer.
 
+## With a request code (no device id to type)
+
+The offline app shows a request code. The customer opens
+https://licers.com/activate on any phone or computer that is online, pastes the
+code, and brings the signed file back. Turn on "Customers activate offline" for
+the product on the Products page (or paste the code in the dashboard where the
+device id goes). The answer must come from a request this computer made, within
+7 days, and is taken once. The SDK also refuses a file when the computer's clock
+was set back.
+
+```go
+req, err := c.OfflineRequest(key, nil)                 // show req.Code, or req.URL as a QR code
+lic, err := c.ActivateOffline(answer, "license.lic", nil) // the .lic text or its path
+lic, err = c.CheckOffline("license.lic", nil)            // every start, no network
+ret, err := c.ReturnOffline("license.lic", "")           // moving computers: show ret.Code
+```
+
+A return code entered at /activate frees the device place (it counts against the
+product's device removals per 30 days). Refusals are `ErrInvalidLicense`; `err.(*licers.Error).Code` says why: `not_requested`, `activation_window`,
+`returned`, `clock_set_back`, `clock_behind`.
+
+## Check-in (files that must be renewed)
+
+With "Files must be renewed" on for the product, every offline file ends within
+that many days. Before then the app makes a renewal code from its file (no key
+needed); the customer enters it at /activate and brings the new file back. It
+works only while the key is still good, so a revoked or ended key reaches the
+computer in time. When a file ends and the key goes on, the check refuses it
+with the code `renewal_due`.
+
+```go
+ren, err := c.OfflineRenewal("license.lic", nil)         // show ren.Code, or ren.URL as a QR code
+lic, err := c.ActivateOffline(answer, "license.lic", nil) // the new file replaces the old one
+```
+
+## Usage credits offline
+
+With "Offline usage credits" on for the product, every offline file carries up to
+that many of the key's usage credits (taken from its balance when the file is made
+or renewed). The app spends them with no network, never past what the file
+carries. Renewal and return codes report how many were used, and the rest go back
+to the key. The count is kept on the computer, so pair it with "Files must be
+renewed" to keep a deleted count from mattering for long.
+
+```go
+cr, err := c.UseOfflineCredits("license.lic", 1, nil) // 0 only reads: cr.Used, cr.Remaining, cr.Credits
+// ErrUsageExceeded when used up; err.(*licers.Error).Code == "no_offline_credits" without credits
+```
+
 ## Sign in with email
 
 Instead of a key: `SignIn` shows a code and waits while the customer signs in to
@@ -196,6 +245,21 @@ seat limit come from that file, and no seat lasts beyond the file. License-serve
 mode must be on: only then are the server's answers trusted, and only for
 validating and seats. Usage credits, remote variables and update checks always
 come from Licers itself.
+
+## Deactivate this computer
+
+Your app's "Deactivate" button: frees this computer's place on the key, so the
+customer can use it on another computer without asking you. It counts against
+the same 30-day allowance as removals in the customer portal (Portal settings).
+
+```go
+left, err := c.Deactivate(ctx, key) // refused: ErrInvalidLicense, err.(*licers.Error).Code says why
+```
+
+A refusal says why: not activated on this computer, or the seller's rules (turned
+off, or the allowance used up; the message says whom to contact). A network
+error means it may still be activated. Forget the key on this device after a
+success.
 
 ## Usage credits
 
@@ -400,9 +464,14 @@ func main() {
 	}
 	fmt.Println("New version:", update.Version)
 	fmt.Println("What's new:", update.Notes)
-	// The answer is signed, but DownloadURL and Notes are not: check the URL is on
-	// your own host, and verify the file against a hash you publish.
 	fmt.Println("Download:", update.DownloadURL)
+	// The answer and the file's SHA-256 are signed; DownloadURL and Notes are not.
+	// Save the download to a file, then check it before you run or install it:
+	if err := licers.VerifyDownload(update, "downloaded-setup.exe"); err != nil {
+		fmt.Println("Do not install it:", err)
+		return
+	}
+	fmt.Println("The download is genuine: safe to install.")
 }
 ```
 
