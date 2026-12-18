@@ -17,9 +17,12 @@ const (
 // unreachable server keeps the seat only until its last signed expiry.
 // Always call Stop when done (defer session.Stop()).
 type FloatingSession struct {
-	client    *Client
+	client *Client
+	// SeatsUsed is how many seats of the key were in use when the seat was
+	// checked out, this one included.
 	SeatsUsed int64
-	SeatsMax  int64
+	// SeatsMax is how many seats the key allows at once.
+	SeatsMax int64
 
 	mu       sync.Mutex
 	leaseID  string

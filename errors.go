@@ -44,6 +44,7 @@ const (
 	KindRateLimited
 )
 
+// String gives the kind's name, like "invalid_license".
 func (k Kind) String() string {
 	switch k {
 	case KindNetwork:
@@ -80,7 +81,10 @@ func (k Kind) String() string {
 
 // Error is every error this package returns.
 type Error struct {
-	Kind    Kind
+	// Kind says what went wrong; errors.Is with ErrNetwork, ErrInvalidLicense
+	// and the other Err values tests it too.
+	Kind Kind
+	// Message is the reason, safe to show to the user.
 	Message string
 	// Status is the HTTP status behind the error, or 0.
 	Status int
@@ -98,7 +102,10 @@ type Error struct {
 	Err error
 }
 
+// Error returns Message.
 func (e *Error) Error() string { return e.Message }
+
+// Unwrap returns the underlying transport error, if any.
 func (e *Error) Unwrap() error { return e.Err }
 
 // Is makes errors.Is(err, licers.ErrSignature) and friends work. ErrNetwork

@@ -28,7 +28,8 @@ import (
 // for Analytics and SDK Health.
 var opIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
 
-const Version = "1.4.0"
+// Version is this SDK's version, sent in the User-Agent.
+const Version = "1.4.1"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
@@ -128,11 +129,13 @@ func New(publicKey string, opts *Options) (*Client, error) {
 
 // Usage is a key's credit balance, from a signed answer.
 type Usage struct {
+	// Used is the credits used: in this period for credits that refill, else in total.
 	Used int64
 	// Limit is nil when there is no cap.
 	Limit *int64
 	// Reset is "" (one-time pack), "daily" or "monthly".
-	Reset    string
+	Reset string
+	// ResetsAt is when the count next goes back to 0 (ISO 8601), for credits that refill.
 	ResetsAt string
 	// Spent is what this call spent (0 for a read).
 	Spent int64
@@ -152,7 +155,9 @@ func (u Usage) Remaining() *int64 {
 
 // ValidationResult is the outcome of Client.Validate.
 type ValidationResult struct {
-	Valid     bool
+	// Valid is true when the key may be used. Check it first.
+	Valid bool
+	// ProductID is the product the key belongs to, from the signed answer.
 	ProductID string
 	// ExpiresAt is an ISO 8601 date, or "" for a lifetime key.
 	ExpiresAt string
@@ -198,13 +203,18 @@ func featureInt(m map[string]any, name string) (int64, bool) {
 
 // Lease is a reserved floating seat (see StartSession for the managed form).
 type Lease struct {
-	LeaseID   string
+	// LeaseID is the seat's id, for Heartbeat and Release.
+	LeaseID string
+	// ProductID is the product the key belongs to.
 	ProductID string
+	// ExpiresAt is when the seat ends unless a heartbeat extends it (ISO 8601, signed).
 	ExpiresAt string
 	// Interval is the server's suggested heartbeat interval, in seconds.
-	Interval  int64
+	Interval int64
+	// SeatsUsed is how many seats of this key are in use, this one included.
 	SeatsUsed int64
-	SeatsMax  int64
+	// SeatsMax is how many seats the key allows at once.
+	SeatsMax int64
 	// NotAfter: from a license server, when its server file ends. No seat lasts beyond it.
 	NotAfter string
 }
@@ -221,18 +231,25 @@ const (
 	Unconfirmed
 )
 
+// String gives "held", "lost" or "unconfirmed".
 func (s HeartbeatState) String() string {
 	return [...]string{"held", "lost", "unconfirmed"}[s]
 }
 
 // UpdateInfo is the outcome of Client.CheckUpdate.
 type UpdateInfo struct {
+	// UpdateAvailable is true when a newer version than yours is published on this channel.
 	UpdateAvailable bool
-	Version         string
-	Channel         string
-	ProductID       string
-	Filename        string
-	Size            int64
+	// Version is the newest version, or "" when the channel has no release.
+	Version string
+	// Channel is "stable" or "beta".
+	Channel string
+	// ProductID is the product the key belongs to.
+	ProductID string
+	// Filename is the release file's name, or "".
+	Filename string
+	// Size is the release file's size in bytes (0 when there is no release).
+	Size int64
 	// SHA256 is the file's SHA-256 (hex), signed; "" when the seller gave none.
 	// Check a download with VerifyDownload before running it.
 	SHA256 string

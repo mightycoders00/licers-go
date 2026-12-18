@@ -8,7 +8,7 @@ Every answer from the license server is **Ed25519-signed** with your account key
 go get licers.com/go/licers
 ```
 
-Your public key and product id are on the dashboard’s [Integration](https://app.licers.com/developers/integration) page. The public key is safe to ship inside your app. Each example below is a complete file.
+Your public key and product id are on the dashboard’s [Integration](https://app.licers.com/developers/integration) page. The public key is safe to ship inside your app. The longer examples below are complete files; the short ones show only the calls to add.
 
 ## Check a key
 
@@ -206,9 +206,10 @@ lic, err := c.ActivateOffline(answer, "license.lic", nil) // the new file replac
 With "Offline usage credits" on for the product, every offline file carries up to
 that many of the key's usage credits (taken from its balance when the file is made
 or renewed). The app spends them with no network, never past what the file
-carries. Renewal and return codes report how many were used, and the rest go back
-to the key. The count is kept on the computer, so pair it with "Files must be
-renewed" to keep a deleted count from mattering for long.
+carries. Credits a file doesn't use stay spent; a renewed file carries a fresh
+allowance. The count is kept on the computer: someone who deletes it can spend the
+file's credits again until the file ends, so keep files short with "Files must be
+renewed".
 
 ```go
 cr, err := c.UseOfflineCredits("license.lic", 1, nil) // 0 only reads: cr.Used, cr.Remaining, cr.Credits

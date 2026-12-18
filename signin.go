@@ -167,6 +167,10 @@ func (s *SignIn) waitFor() time.Duration {
 	return w
 }
 
+// Wait asks at the server's pace until the customer approves, and returns the
+// token (keep it like a key; it works only on this device). It returns an
+// *Error of KindSignInDenied or KindSignInExpired when the customer declines or
+// the code runs out, and ctx's error when ctx ends first.
 func (s *SignIn) Wait(ctx context.Context) (string, error) {
 	for {
 		select {

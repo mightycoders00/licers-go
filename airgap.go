@@ -34,21 +34,28 @@ const issueSkew = 600
 // OfflineCode is a code for the offline machine to show, and the page address
 // with it (for a QR code).
 type OfflineCode struct {
+	// Code is what to show: "LCR1." (request), "LCN1." (renewal) or "LCX1."
+	// (return), then base64url. The customer enters it at the activate page.
 	Code string
-	URL  string
+	// URL is the activate page with the code in it, for a link or a QR code.
+	URL string
 	// Nonce is the request's one-time number (request codes only).
 	Nonce string
 }
 
 // RequestOptions are the optional parts of an offline request.
 type RequestOptions struct {
+	// ProductID is your product: the activate page refuses a key of another one.
 	ProductID  string
 	HWID       string // "" = HWID()
 	DeviceName string // "" = the host name
+	// AppVersion is your app's version, sent with the request.
 	AppVersion string
 	// ActivateURL is the page that answers codes ("" = DefaultActivateURL).
 	ActivateURL string
-	StateDir    string
+	// StateDir is where the SDK keeps its open requests ("" = the device id's
+	// folder). Use the same folder for ActivateOfflineLicense.
+	StateDir string
 }
 
 // offlineState is what this machine remembers, in offline_state.json next to
@@ -240,7 +247,12 @@ func dropCounts(s *offlineState, grant string) {
 
 // OfflineCredits is what UseOfflineCredits reports.
 type OfflineCredits struct {
-	Used, Remaining, Credits int64
+	// Used is how many credits were spent from this file on this computer.
+	Used int64
+	// Remaining is how many are left in this file.
+	Remaining int64
+	// Credits is what the file carries in all.
+	Credits int64
 }
 
 // UseOfflineCredits spends amount of the usage credits the file carries (the
@@ -248,8 +260,8 @@ type OfflineCredits struct {
 // VerifyOfflineLicense first. KindUsageExceeded when they would run past what
 // the file carries (nothing spent); KindInvalidLicense with Code
 // "no_offline_credits" for a file without credits. amount 0 only reads the
-// count. Renewal and return codes report the count, so the unused credits go
-// back to the key. If the count can't be saved, nothing is spent. opts may be nil.
+// count. The key's balance took the file's credits when it was made or renewed;
+// what the app doesn't use stays spent. If the count can't be saved, nothing is spent. opts may be nil.
 func UseOfflineCredits(publicKey, tokenOrPath string, amount int64, opts *OfflineOptions) (*OfflineCredits, error) {
 	if amount < 0 || amount > 1_000_000 {
 		return nil, newErr(KindConfig, "amount must be a whole number from 0 to 1000000")
@@ -296,10 +308,12 @@ func UseOfflineCredits(publicKey, tokenOrPath string, amount int64, opts *Offlin
 
 // RenewalOptions are the optional parts of a renewal code.
 type RenewalOptions struct {
+	// AppVersion is your app's version, sent with the renewal.
 	AppVersion string
 	// ActivateURL is the page that answers codes ("" = DefaultActivateURL).
 	ActivateURL string
-	StateDir    string
+	// StateDir is where the SDK keeps what it remembers ("" = the device id's folder).
+	StateDir string
 }
 
 // CreateOfflineRenewal is check-in: a renewal code made from the machine's

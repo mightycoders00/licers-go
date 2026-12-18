@@ -17,11 +17,14 @@ const MaxLicenseFile = 64 * 1024
 type OfflineLicense struct {
 	// Key is set by format 1 files only; format 2 leaves the key out.
 	Key string
-	// LicenseID and KeyHint (the key's last 4 characters): format 2.
+	// LicenseID is the key's id (format 2).
 	LicenseID string
-	KeyHint   string
+	// KeyHint is the key's last 4 characters (format 2; "" for a short key).
+	KeyHint string
+	// ProductID is the product the file is for.
 	ProductID string
-	Customer  string
+	// Customer is the customer's name on the key, or "".
+	Customer string
 	// ExpiresAt is in Unix seconds; 0 means it never expires.
 	ExpiresAt int64
 	// HWID is the device the file is locked to ("" = any device).
@@ -34,9 +37,11 @@ type OfflineLicense struct {
 	IssuedAt int64
 	// GrantID is the file's own id: a return code names it ("" in older files).
 	GrantID string
-	// Nonce and ActivateBy are set in a file that answers a request code: that
-	// request's one-time number, and by when (Unix seconds) it must be taken.
-	Nonce      string
+	// Nonce is set in a file that answers a request code: that request's
+	// one-time number.
+	Nonce string
+	// ActivateBy is by when (Unix seconds) a file that answers a request code
+	// must be taken.
 	ActivateBy int64
 	// Renewable is true when the seller wants the file renewed before it ends
 	// (check-in): make a renewal code with CreateOfflineRenewal.
