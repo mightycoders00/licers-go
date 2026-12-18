@@ -11,7 +11,7 @@ import (
 	"log"
 	"os"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func env(k string) string {

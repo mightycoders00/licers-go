@@ -392,7 +392,7 @@ func TestOfflineLicense(t *testing.T) {
 	if err != nil || l.Customer != "Jane" || l.Key != "PY-OFFLINE" || !l.FeatureBool("pro") || l.ExpiresAt < time.Now().Unix() {
 		t.Fatalf("%v %+v", err, l)
 	}
-	if l, err := VerifyOfflineLicense(kitPub, tok("anydevice"), &OfflineOptions{HWID: "whatever"}); err != nil || l.ExpiresAt != 0 {
+	if l, err := VerifyOfflineLicense(kitPub, tok("anydevice"), &OfflineOptions{HWID: "whatever", ProductID: "prod_A"}); err != nil || l.ExpiresAt != 0 {
 		t.Fatal("anydevice", err)
 	}
 	cases := []struct {
@@ -400,13 +400,13 @@ func TestOfflineLicense(t *testing.T) {
 		opts  *OfflineOptions
 		want  *Error
 	}{
-		{tok("ok"), &OfflineOptions{HWID: "other"}, ErrInvalidLicense},
+		{tok("ok"), &OfflineOptions{HWID: "other", ProductID: "prod_A"}, ErrInvalidLicense},
 		{tok("prodB"), &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"}, ErrProductMismatch},
-		{tok("expired"), &OfflineOptions{HWID: "hw-1"}, ErrInvalidLicense},
-		{tok("badexpiry"), &OfflineOptions{HWID: "hw-1"}, ErrInvalidLicense},
-		{tok("tampered"), &OfflineOptions{HWID: "hw-1"}, ErrSignature},
-		{"garbage", &OfflineOptions{HWID: "hw-1"}, ErrSignature},
-		{tok("ok") + ".extra", &OfflineOptions{HWID: "hw-1"}, ErrSignature},
+		{tok("expired"), &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"}, ErrInvalidLicense},
+		{tok("badexpiry"), &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"}, ErrInvalidLicense},
+		{tok("tampered"), &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"}, ErrSignature},
+		{"garbage", &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"}, ErrSignature},
+		{tok("ok") + ".extra", &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"}, ErrSignature},
 	}
 	for i, c := range cases {
 		_, err := VerifyOfflineLicense(kitPub, c.token, c.opts)
@@ -416,7 +416,7 @@ func TestOfflineLicense(t *testing.T) {
 	if err := os.WriteFile(path, []byte(tok("ok")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyOfflineLicense(kitPub, path, &OfflineOptions{HWID: "hw-1"}); err != nil {
+	if _, err := VerifyOfflineLicense(kitPub, path, &OfflineOptions{HWID: "hw-1", ProductID: "prod_A"}); err != nil {
 		t.Fatal("from a path:", err)
 	}
 }
@@ -485,7 +485,7 @@ func TestOfflineHugeFile(t *testing.T) {
 	if err := os.WriteFile(p, []byte(strings.Repeat("A", 70*1024)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyOfflineLicense(kitPub, p, nil); err == nil || !strings.Contains(err.Error(), "too large") {
+	if _, err := VerifyOfflineLicense(kitPub, p, &OfflineOptions{ProductID: "prod_A"}); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("huge file: %v", err)
 	}
 }

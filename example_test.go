@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func Example() {

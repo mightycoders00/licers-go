@@ -197,7 +197,7 @@ func TestCheckinRenewal(t *testing.T) {
 			return err.Error()
 		}() + ">"
 	}
-	opts := &OfflineOptions{HWID: "h1", StateDir: dir}
+	opts := &OfflineOptions{HWID: "h1", ProductID: "prod_A", StateDir: dir}
 	// Ended while the key goes on (or never ends): renewal is due, not "expired".
 	if _, err := VerifyOfflineLicense(pk, lic(map[string]any{"expires_at": now - 60, "key_expires_at": now + 86400}), opts); code(err) != "renewal_due" {
 		t.Fatal("key goes on:", err)
@@ -311,7 +311,7 @@ func TestOfflineCredits(t *testing.T) {
 		_ = d.Decode(&m)
 		return m
 	}
-	o := &OfflineOptions{HWID: "h1", StateDir: dir}
+	o := &OfflineOptions{HWID: "h1", ProductID: "prod_A", StateDir: dir}
 	save := filepath.Join(dir, "app.lic")
 	_ = os.WriteFile(save, []byte(lic(nil)), 0o600)
 	want := func(c *OfflineCredits, err error, used, rem, cr int64, what string) {
@@ -390,16 +390,37 @@ func TestOfflineCredits(t *testing.T) {
 	// The client, with its product; a count that can't be saved spends nothing.
 	save3 := filepath.Join(dir, "app3.lic")
 	_ = os.WriteFile(save3, []byte(lic(map[string]any{"grant_id": "g3"})), 0o600)
+	// Options without a product id: the client's own product decides.
+	oc := *o
+	oc.ProductID = ""
 	cl, _ := New(pk, &Options{ProductID: "prod_A"})
-	c, err = cl.UseOfflineCredits(save3, 4, o)
+	c, err = cl.UseOfflineCredits(save3, 4, &oc)
 	want(c, err, 4, 6, 10, "client")
 	cl2, _ := New(pk, &Options{ProductID: "prod_B"})
-	if _, err := cl2.UseOfflineCredits(save3, 1, o); !errors.Is(err, ErrProductMismatch) {
+	if _, err := cl2.UseOfflineCredits(save3, 1, &oc); !errors.Is(err, ErrProductMismatch) {
 		t.Fatal("other product:", err)
+	}
+	// 2.0.0: no product id anywhere is refused before the file is read.
+	none, _ := New(pk, nil)
+	isReq := func(err error) bool { return errors.Is(err, ErrConfig) && strings.Contains(err.Error(), "ProductID is required") }
+	if _, err := none.UseOfflineCredits(save3, 0, &oc); !isReq(err) {
+		t.Fatal("client without a product:", err)
+	}
+	if _, err := VerifyOfflineLicense(pk, save3, &oc); !isReq(err) {
+		t.Fatal("verify without a product:", err)
+	}
+	if _, err := VerifyOfflineLicense(pk, save3, nil); !isReq(err) {
+		t.Fatal("verify with nil options:", err)
+	}
+	if _, err := ActivateOfflineLicense(pk, save3, filepath.Join(dir, "b.lic"), &oc); !isReq(err) {
+		t.Fatal("activate without a product:", err)
+	}
+	if _, err := none.CheckOffline(save3, &oc); !isReq(err) {
+		t.Fatal("check without a product:", err)
 	}
 	blocked := filepath.Join(dir, "blocked")
 	_ = os.WriteFile(blocked, []byte("x"), 0o600)
-	if _, err := UseOfflineCredits(pk, save3, 1, &OfflineOptions{HWID: "h1", StateDir: filepath.Join(blocked, "sub"), NoClockGuard: true}); err == nil {
+	if _, err := UseOfflineCredits(pk, save3, 1, &OfflineOptions{HWID: "h1", ProductID: "prod_A", StateDir: filepath.Join(blocked, "sub"), NoClockGuard: true}); err == nil {
 		t.Fatal("counted nowhere")
 	}
 }

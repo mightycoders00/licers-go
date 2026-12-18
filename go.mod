@@ -1,3 +1,3 @@
-module licers.com/go/licers
+module licers.com/go/licers/v2
 
 go 1.21

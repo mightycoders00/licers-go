@@ -261,13 +261,10 @@ type OfflineCredits struct {
 // the file carries (nothing spent); KindInvalidLicense with Code
 // "no_offline_credits" for a file without credits. amount 0 only reads the
 // count. The key's balance took the file's credits when it was made or renewed;
-// what the app doesn't use stays spent. If the count can't be saved, nothing is spent. opts may be nil.
+// what the app doesn't use stays spent. If the count can't be saved, nothing is spent. opts.ProductID is required.
 func UseOfflineCredits(publicKey, tokenOrPath string, amount int64, opts *OfflineOptions) (*OfflineCredits, error) {
 	if amount < 0 || amount > 1_000_000 {
 		return nil, newErr(KindConfig, "amount must be a whole number from 0 to 1000000")
-	}
-	if opts == nil {
-		opts = &OfflineOptions{}
 	}
 	lic, err := VerifyOfflineLicense(publicKey, tokenOrPath, opts)
 	if err != nil {
@@ -413,13 +410,13 @@ func CreateOfflineRequest(key string, opts *RequestOptions) (*OfflineCode, error
 // to it). It must answer a request this machine made, within its 7 days, and
 // pass every check of VerifyOfflineLicense. It is saved to savePath (folders
 // made if needed) and the request is used up, so the same answer is not taken
-// twice. opts may be nil.
+// twice. opts.ProductID is required.
 func ActivateOfflineLicense(publicKey, response, savePath string, opts *OfflineOptions) (*OfflineLicense, error) {
 	if savePath == "" {
 		return nil, newErr(KindConfig, "savePath is required: where the app keeps its license file")
 	}
-	if opts == nil {
-		opts = &OfflineOptions{}
+	if err := requireProduct(opts); err != nil {
+		return nil, err
 	}
 	token, err := readLicenseToken(response)
 	if err != nil {

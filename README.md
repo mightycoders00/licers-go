@@ -5,7 +5,7 @@ License-key verification for **Go** apps, against [Licers](https://licers.com): 
 Every answer from the license server is **Ed25519-signed** with your account key and checked here (`crypto/ed25519`), with a fresh random nonce per call, so a cracked "fake license server", an edited response or a replayed one is refused. Standard library only, no dependencies.
 
 ```sh
-go get licers.com/go/licers
+go get licers.com/go/licers/v2
 ```
 
 Your public key and product id are on the dashboard’s [Integration](https://app.licers.com/developers/integration) page. The public key is safe to ship inside your app. The longer examples below are complete files; the short ones show only the calls to add.
@@ -24,7 +24,7 @@ import (
 	"fmt"
 	"log"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func main() {
@@ -78,7 +78,7 @@ import (
 	"fmt"
 	"log"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func main() {
@@ -135,7 +135,7 @@ import (
 	"fmt"
 	"log"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func main() {
@@ -145,7 +145,7 @@ func main() {
 
 	// 2. The customer saves the file next to your app. No network is used here.
 	lic, err := licers.VerifyOfflineLicense("YOUR_PUBLIC_KEY", "license.lic", &licers.OfflineOptions{
-		ProductID: "YOUR_PRODUCT_ID", // your product
+		ProductID: "YOUR_PRODUCT_ID", // required: files for your other products are refused
 	})
 	switch {
 	case errors.Is(err, licers.ErrSignature):
@@ -198,7 +198,7 @@ with the code `renewal_due`.
 
 ```go
 ren, err := c.OfflineRenewal("license.lic", nil)         // show ren.Code, or ren.URL as a QR code
-lic, err := c.ActivateOffline(answer, "license.lic", nil) // the new file replaces the old one
+lic, err := c.ActivateOffline(answer, "license.lic", nil) // saved over the old file; old copies work until they end
 ```
 
 ## Usage credits offline
@@ -277,7 +277,7 @@ import (
 	"fmt"
 	"log"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func main() {
@@ -336,7 +336,7 @@ import (
 	"fmt"
 	"log"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func main() {
@@ -389,7 +389,7 @@ import (
 	"fmt"
 	"log"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func main() {
@@ -441,7 +441,7 @@ import (
 	"fmt"
 	"log"
 
-	"licers.com/go/licers"
+	"licers.com/go/licers/v2"
 )
 
 func main() {
@@ -477,6 +477,17 @@ func main() {
 ```
 
 - The answer is signed, including “no update”. The download link is not: check its host and the file’s hash.
+
+## Upgrading from 1.x
+
+2.0.0 is the module `licers.com/go/licers/v2`: change the import (and run
+`go get licers.com/go/licers/v2`). One behaviour changes: **offline checks need
+your product id.** `VerifyOfflineLicense`, `ActivateOfflineLicense` and
+`UseOfflineCredits` return `ErrConfig` when `OfflineOptions.ProductID` is empty
+(or the options are nil), before the file is read. The `Client` methods fill it
+from `Options.ProductID`. One keypair signs every product of your account, so
+without it a file for a cheaper product would pass. Everything else works as in
+1.4.
 
 ## Errors
 

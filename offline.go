@@ -66,7 +66,9 @@ func (l *OfflineLicense) FeatureInt(name string) (int64, bool) { return featureI
 type OfflineOptions struct {
 	// HWID is this device's id; "" = HWID().
 	HWID string
-	// ProductID, if set, refuses files for your other products.
+	// ProductID is your product's id. Required since 2.0.0: one account key
+	// signs the files of all your products, so "" is an error before the file
+	// is read. The Client's methods fill it from ClientOptions.ProductID.
 	ProductID string
 	// NoClockGuard turns off the clock check: by default a file is refused when
 	// the clock was set back more than a day from the latest time this machine
@@ -79,11 +81,11 @@ type OfflineOptions struct {
 
 // VerifyOfflineLicense checks a signed offline .lic file (a path, or the token
 // itself) with no network call: signature, product, expiry, device and OS
-// lock. opts may be nil. The expiry uses the local clock, which the user
-// controls, so keep offline files short-lived.
+// lock. opts.ProductID is required (a nil opts is an error). The expiry uses
+// the local clock, which the user controls, so keep offline files short-lived.
 func VerifyOfflineLicense(publicKey, tokenOrPath string, opts *OfflineOptions) (*OfflineLicense, error) {
-	if opts == nil {
-		opts = &OfflineOptions{}
+	if err := requireProduct(opts); err != nil {
+		return nil, err
 	}
 	token, err := readLicenseToken(tokenOrPath)
 	if err != nil {
@@ -94,6 +96,14 @@ func VerifyOfflineLicense(publicKey, tokenOrPath string, opts *OfflineOptions) (
 		return nil, err
 	}
 	return checkOffline(data, opts)
+}
+
+// requireProduct refuses a check without the product id (2.0.0).
+func requireProduct(opts *OfflineOptions) error {
+	if opts == nil || opts.ProductID == "" {
+		return newErr(KindConfig, "OfflineOptions.ProductID is required: pass your product id (or ProductID in ClientOptions). One account key signs the offline files of all your products, so without it a file for another of your products would pass.")
+	}
+	return nil
 }
 
 // readLicenseToken reads a .lic file (or takes the text itself), at most MaxLicenseFile bytes.
@@ -159,7 +169,7 @@ func signedOffline(publicKey, token string) (map[string]any, error) {
 func checkOffline(data map[string]any, opts *OfflineOptions) (*OfflineLicense, error) {
 	d := reply(data)
 
-	if opts.ProductID != "" && d.str("product_id") != opts.ProductID {
+	if d.str("product_id") != opts.ProductID {
 		return nil, productMismatch(opts.ProductID, d.str("product_id"))
 	}
 	state := readOfflineState(opts.StateDir)
