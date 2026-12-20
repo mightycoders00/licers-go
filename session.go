@@ -49,7 +49,9 @@ func (c *Client) StartSession(ctx context.Context, key string, onLost func(reaso
 		stop: make(chan struct{}), done: make(chan struct{}),
 	}
 	if t, err := time.Parse(time.RFC3339Nano, lease.NotAfter); err == nil {
-		s.notAfter = t
+		// Held as "this long from now" on the monotonic clock: setting the
+		// computer's clock back while the app runs doesn't move it.
+		s.notAfter = time.Now().Add(time.Until(t))
 	}
 	go s.run(lease, onLost)
 	return s, nil

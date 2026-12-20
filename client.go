@@ -29,7 +29,7 @@ import (
 var opIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
 
 // Version is this SDK's version, sent in the User-Agent.
-const Version = "2.0.0"
+const Version = "2.0.1"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
