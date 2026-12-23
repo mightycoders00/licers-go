@@ -24,7 +24,8 @@ func refusal(status int, d reply, fallback string) *Error {
 	if d["signed_out"] == true {
 		return &Error{Kind: KindSignedOut, Status: status, Message: errorOr(d, fallback)}
 	}
-	return &Error{Kind: KindInvalidLicense, Status: status, Message: errorOr(d, fallback)}
+	// The server's reason goes with it, when it gave one (not_in_beta, os_locked, not_activated...).
+	return &Error{Kind: KindInvalidLicense, Status: status, Message: errorOr(d, fallback), Code: d.str("code")}
 }
 
 // ---- sign in instead of a key ------------------------------------------------------

@@ -335,17 +335,17 @@ func TestStopDuringHeartbeatWaitsForIt(t *testing.T) {
 
 func TestPlan(t *testing.T) {
 	exp := time.Now().Add(60 * time.Second).UTC().Format("2006-01-02T15:04:05.000Z")
-	d, iv := plan(exp, 30*time.Second, time.Time{})
+	d, iv := plan(exp, nil, 30*time.Second, time.Time{})
 	// Interval: the smaller of the server's 30 s and half the time left (just under 30 s here).
 	if iv > 30*time.Second || iv < 29*time.Second || time.Until(d) < 85*time.Second || time.Until(d) > 91*time.Second {
 		t.Fatal(iv, time.Until(d))
 	}
-	_, iv = plan(time.Now().Add(10*time.Second).UTC().Format(time.RFC3339Nano), 30*time.Second, time.Time{})
+	_, iv = plan(time.Now().Add(10*time.Second).UTC().Format(time.RFC3339Nano), nil, 30*time.Second, time.Time{})
 	if iv > 5*time.Second || iv < 4*time.Second {
 		t.Fatal("short expiry must shorten the interval", iv)
 	}
 	prev := time.Now().Add(time.Hour)
-	if d, iv := plan("garbage", 1*time.Second, prev); !d.Equal(prev) || iv != minInterval {
+	if d, iv := plan("garbage", nil, 1*time.Second, prev); !d.Equal(prev) || iv != minInterval {
 		t.Fatal("unparseable expiry keeps the previous deadline, interval clamped")
 	}
 }
@@ -383,6 +383,14 @@ func TestUpdateCheck(t *testing.T) {
 	wantKind(t, err, ErrSignature, "an answer without signature_v2")
 	if _, err := client(t, "needhwid").CheckUpdate(ctx, "K", "1.0.0", "stable"); err != nil {
 		t.Fatalf("the device id was not sent: %v", err)
+	}
+	if _, err := client(t, "needplatform").CheckUpdate(ctx, "K", "1.0.0", "stable"); err != nil {
+		t.Fatalf("the platform was not sent: %v", err)
+	}
+	_, err = client(t, "notbeta").CheckUpdate(ctx, "K", "1.0.0", "beta")
+	var ue *Error
+	if !errors.As(err, &ue) || ue.Code != "not_in_beta" || !IsRefusal(err) {
+		t.Fatalf("an update refusal must keep the server's code: %v", err)
 	}
 }
 

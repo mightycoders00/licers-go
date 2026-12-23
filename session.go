@@ -53,13 +53,21 @@ func (c *Client) StartSession(ctx context.Context, key string, onLost func(reaso
 		// computer's clock back while the app runs doesn't move it.
 		s.notAfter = time.Now().Add(time.Until(t))
 	}
+	// The deadline is set before the heartbeat goroutine starts: Active() right
+	// after StartSession already answers from the signed end.
+	d0, _ := plan(lease.ExpiresAt, lease.left, time.Duration(lease.Interval)*time.Second, time.Time{})
+	if !s.notAfter.IsZero() && d0.After(s.notAfter) {
+		d0 = s.notAfter
+	}
+	s.deadline = d0
 	go s.run(lease, onLost)
 	return s, nil
 }
 
 // plan returns the deadline and next interval from a SIGNED expiry; the
-// server's advisory interval is clamped.
-func plan(expiresAt string, interval time.Duration, prevDeadline time.Time) (time.Time, time.Duration) {
+// server's advisory interval is clamped. left, when known, is the time the seat
+// has by the server's own clock, and wins over this computer's clock.
+func plan(expiresAt string, left *time.Duration, interval time.Duration, prevDeadline time.Time) (time.Time, time.Duration) {
 	now := time.Now()
 	if interval < minInterval {
 		interval = minInterval
@@ -73,6 +81,9 @@ func plan(expiresAt string, interval time.Duration, prevDeadline time.Time) (tim
 		return deadline, interval
 	}
 	remaining := exp.Sub(now)
+	if left != nil {
+		remaining = *left
+	}
 	if remaining <= 0 {
 		// The grace runs from the signed end: a lease already past it gets what is left.
 		return now.Add(remaining + sessionGrace), interval
@@ -91,7 +102,7 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 	// The server's advice stays the base: a cadence shortened once (a lease near
 	// its end) is not taken as the new advice.
 	advised := time.Duration(lease.Interval) * time.Second
-	deadline, interval := plan(lease.ExpiresAt, advised, time.Time{})
+	deadline, interval := plan(lease.ExpiresAt, lease.left, advised, time.Time{})
 	capped := func() {
 		if s.notAfter.IsZero() {
 			return
@@ -140,7 +151,7 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 			case <-ctx.Done():
 			}
 		}()
-		state, exp := s.client.Heartbeat(ctx, id)
+		state, exp, left := s.client.heartbeat(ctx, id)
 		cancel()
 		select {
 		case <-s.stop:
@@ -152,7 +163,7 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 			lose("The license server ended this session.")
 			return
 		case Held:
-			deadline, interval = plan(exp, advised, deadline)
+			deadline, interval = plan(exp, left, advised, deadline)
 			capped()
 			s.setDeadline(deadline)
 		case Unconfirmed:

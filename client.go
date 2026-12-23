@@ -29,7 +29,7 @@ import (
 var opIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
 
 // Version is this SDK's version, sent in the User-Agent.
-const Version = "2.0.1"
+const Version = "2.1.0"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
@@ -217,6 +217,8 @@ type Lease struct {
 	SeatsMax int64
 	// NotAfter: from a license server, when its server file ends. No seat lasts beyond it.
 	NotAfter string
+	// left: the time the seat has, by the server's own clock (nil when unknown).
+	left *time.Duration
 }
 
 // HeartbeatState is the outcome of one heartbeat.
@@ -792,7 +794,20 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	}
 	used, _ := seats.integer("used")
 	seatsMax, _ := seats.integer("max")
-	return &Lease{LeaseID: d.str("lease_id"), ProductID: d.str("product_id"), ExpiresAt: d.str("expires_at"), Interval: interval, SeatsUsed: used, SeatsMax: seatsMax, NotAfter: notAfter}, nil
+	return &Lease{LeaseID: d.str("lease_id"), ProductID: d.str("product_id"), ExpiresAt: d.str("expires_at"), Interval: interval, SeatsUsed: used, SeatsMax: seatsMax, NotAfter: notAfter, left: timeLeft(d, d.str("expires_at"))}, nil
+}
+
+// timeLeft is how long a seat has by the server's own clock: its signed end
+// minus its signed issued_at (both checked before this runs). Sessions count it
+// down here, so a computer clock an hour off can't end a seat at once.
+func timeLeft(d reply, expiresAt string) *time.Duration {
+	issued, ok := d.integer("issued_at")
+	exp, err := time.Parse(time.RFC3339Nano, expiresAt)
+	if !ok || err != nil {
+		return nil
+	}
+	left := exp.Sub(time.Unix(issued, 0))
+	return &left
 }
 
 // Deactivate frees this device's place on the key ("Deactivate this computer"),
@@ -825,28 +840,38 @@ func (c *Client) Deactivate(ctx context.Context, key string) (removalsLeft int, 
 // Heartbeat renews a seat once. Unconfirmed (server unreachable) must never
 // extend a seat on its own. expiresAt is the signed new expiry when Held.
 func (c *Client) Heartbeat(ctx context.Context, leaseID string) (state HeartbeatState, expiresAt string) {
+	state, expiresAt, _ = c.heartbeat(ctx, leaseID)
+	return state, expiresAt
+}
+
+// heartbeat is Heartbeat with the time the seat has left by the server's clock.
+func (c *Client) heartbeat(ctx context.Context, leaseID string) (state HeartbeatState, expiresAt string, left *time.Duration) {
 	n := newNonce()
 	status, d, err := c.post(ctx, "/api/v1/heartbeat", map[string]any{"lease_id": leaseID, "nonce": n})
 	if err != nil {
-		return Unconfirmed, ""
+		return Unconfirmed, "", nil
 	}
 	if status == 429 {
-		return Unconfirmed, ""
+		return Unconfirmed, "", nil
 	}
 	if status != 200 {
-		return Lost, ""
+		return Lost, "", nil
 	}
 	if c.verifySigned(d, []any{"pylicense.heartbeat.v1", leaseID, d["expires_at"], n}, n, "Heartbeat", true) != nil {
-		return Lost, ""
+		return Lost, "", nil
 	}
 	exp := d.str("expires_at")
-	// From a license server: never past the end of its signed file.
+	left = timeLeft(d, exp)
+	// From a license server: never past the end of its signed file (a date, on this clock).
 	if _, file, err := c.answerKey(d, true); err == nil && file != nil {
 		if t, perr := time.Parse(time.RFC3339Nano, exp); perr != nil || t.Unix() > file.expiresAt {
 			exp = isoDate(file.expiresAt)
 		}
+		if untilFile := time.Until(time.Unix(file.expiresAt, 0)); left == nil || untilFile < *left {
+			left = &untilFile
+		}
 	}
-	return Held, exp
+	return Held, exp, left
 }
 
 // Release frees a seat. Idempotent; network errors are ignored.
@@ -865,7 +890,9 @@ func (c *Client) CheckUpdate(ctx context.Context, key, currentVersion, channel s
 	}
 	n := newNonce()
 	// The device id too: the seller's device blocklist applies to updates.
-	status, d, err := c.post(ctx, "/api/v1/update", c.pin(keyBody(key, map[string]any{"current_version": currentVersion, "channel": channel, "nonce": n, "hwid": c.device()})))
+	status, d, err := c.post(ctx, "/api/v1/update", c.pin(keyBody(key, map[string]any{"current_version": currentVersion, "channel": channel, "nonce": n, "hwid": c.device(),
+		// A key locked to one OS is checked against this, also on a device only ever activated offline.
+		"platform": truncateRunes(platformString(), 60)})))
 	if err != nil {
 		return nil, err
 	}

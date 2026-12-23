@@ -6,9 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -84,15 +82,51 @@ func readOfflineState(dir string) offlineState {
 	return s
 }
 
+// lockState lets one copy of the app at a time between reading the state and
+// writing it back: copies running together each read the same count and the
+// last write won, so credits the others spent were never counted. A lock file
+// made only if it does not exist; one left by a copy that crashed is taken
+// after 10 s.
+func lockState(p string) (unlock func(), err error) {
+	lock := p + ".lock"
+	start := time.Now()
+	for {
+		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			f.Close()
+			return func() { _ = os.Remove(lock) }, nil
+		}
+		if os.IsExist(err) {
+			if st, serr := os.Stat(lock); serr == nil && time.Since(st.ModTime()) > 10*time.Second {
+				_ = os.Remove(lock)
+				continue
+			}
+			if time.Since(start) > 15*time.Second {
+				return nil, fmt.Errorf("offline state is locked: %s", lock)
+			}
+		} else if !os.IsPermission(err) || time.Since(start) > 2*time.Second {
+			// Windows: a lock just removed by another copy can't be made again
+			// for a moment. A folder that can't be written stays so.
+			return nil, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // updateOfflineState reads, changes and writes the state in one go (written
-// whole to a temporary file, then moved into place).
+// whole to a temporary file, then moved into place), under lockState.
 func updateOfflineState(dir string, change func(*offlineState)) error {
-	s := readOfflineState(dir)
-	change(&s)
 	p := offlineStateFile(dir)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
+	unlock, err := lockState(p)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s := readOfflineState(dir)
+	change(&s)
 	b, err := json.Marshal(s)
 	if err != nil {
 		return err
@@ -103,11 +137,19 @@ func updateOfflineState(dir string, change func(*offlineState)) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	// Windows refuses to replace a file another copy is reading at that moment:
+	// wait for the read to end (2 s at most).
+	for i := 0; ; i++ {
+		err := os.Rename(tmp, p)
+		if err == nil {
+			return nil
+		}
+		if runtime.GOOS != "windows" || i >= 200 {
+			_ = os.Remove(tmp)
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return nil
 }
 
 func codedErr(k Kind, code, msg string) *Error {
@@ -457,8 +499,10 @@ func ActivateOfflineLicense(publicKey, response, savePath string, opts *OfflineO
 // machine won't take it again; carry the return code to the activate page to
 // free its device place for another computer. Works for files made since
 // return codes came in (they carry a grant id). The signature is checked
-// first, so a stray file is never deleted by mistake. activateURL "" =
-// DefaultActivateURL; stateDir "" = the device id's folder.
+// first, so a stray file is never deleted by mistake. A file that can't be
+// deleted (in use, no permission) is refused on this machine all the same, so
+// the code is still given. activateURL "" = DefaultActivateURL; stateDir "" =
+// the device id's folder.
 func ReturnOfflineLicense(publicKey, path, activateURL, stateDir string) (*OfflineCode, error) {
 	st, err := os.Stat(path)
 	if err != nil || !st.Mode().IsRegular() {
@@ -495,9 +539,8 @@ func ReturnOfflineLicense(publicKey, path, activateURL, stateDir string) (*Offli
 	if err != nil {
 		return nil, newErr(KindConfig, "the return could not be saved in %s: set LICERS_HWID_DIR to a folder the app can write", filepath.Dir(offlineStateFile(stateDir)))
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
+	// From here this machine refuses the file, deleted or not: the customer must get the code.
+	_ = os.Remove(path)
 	var h any
 	if hw := d.str("hwid"); hw != "" {
 		h = hw

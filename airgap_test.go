@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -137,6 +138,20 @@ func TestAirgapRequestAnswerReturnAndClock(t *testing.T) {
 	_ = os.WriteFile(old, []byte(lic(map[string]any{"v": 2, "license_id": "L1", "product_id": "prod_A"})), 0o600)
 	_, err = ReturnOfflineLicense(pk, old, "", dir)
 	wantCode(err, "no_return", "a file without grant id")
+	// A file that can't be deleted (open elsewhere, on Windows) still gives the code, and
+	// is refused here; the same call again gives it again.
+	if runtime.GOOS == "windows" {
+		held, err := os.Open(save)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept, err := ReturnOfflineLicense(pk, save, "", dir)
+		_, there := os.Stat(save)
+		held.Close()
+		if err != nil || there != nil || decode(kept.Code, "LCX1.")["g"] != "g1" {
+			t.Fatalf("a file in use: %v, still there: %v", err, there)
+		}
+	}
 	ret, err := ReturnOfflineLicense(pk, save, "https://example.test/activate/", dir)
 	if err != nil {
 		t.Fatal(err)
