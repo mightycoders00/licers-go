@@ -211,11 +211,7 @@ func checkOffline(data map[string]any, opts *OfflineOptions) (*OfflineLicense, e
 	}
 	// This device's id is read only for a file locked to one device.
 	if h := d.str("hwid"); h != "" {
-		me := opts.HWID
-		if me == "" {
-			me = HWID()
-		}
-		if h != me {
+		if h != deviceID(opts.HWID) {
 			return nil, newErr(KindInvalidLicense, "License file is not valid for this machine")
 		}
 	}

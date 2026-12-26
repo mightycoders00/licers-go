@@ -58,7 +58,7 @@ func (c *Client) StartSignIn(ctx context.Context) (*SignIn, error) {
 	}
 	name, _ := os.Hostname()
 	status, d, err := c.post(ctx, "/api/v1/signin/start", map[string]any{
-		"product_id": c.productID, "hwid": truncateRunes(c.device(), 256),
+		"product_id": c.productID, "hwid": c.device(),
 		"device_name": truncateRunes(name, 120), "platform": truncateRunes(platformString(), 60),
 	})
 	if err != nil {

@@ -292,7 +292,7 @@ func TestFloatingSession(t *testing.T) {
 	wantKind(t, s.EnsureActive(), ErrSeatUnavailable, "after stop")
 	_, err = client(t, "full").StartSession(ctx, "K", nil)
 	wantKind(t, err, ErrSeatUnavailable, "full")
-	for sc, want := range map[string]HeartbeatState{"forged": Lost, "gone": Lost, "down": Unconfirmed} {
+	for sc, want := range map[string]HeartbeatState{"forged": Lost, "gone": Lost, "down": Unconfirmed, "proxy403": Unconfirmed, "page403": Unconfirmed} {
 		if st, _ := client(t, sc).Heartbeat(ctx, "L-1"); st != want {
 			t.Fatalf("%s: got %v", sc, st)
 		}
@@ -535,6 +535,33 @@ func TestLongDeviceIDSentWhole(t *testing.T) {
 	}
 	if _, err := client(t, "hwid250", long).Lease(ctx, "K"); err != nil {
 		t.Fatalf("lease: %v", err)
+	}
+}
+
+// An id longer than the server takes (256) is cut the same way on every call, signed
+// answers and offline request codes included.
+func TestTooLongDeviceIDCutEverywhere(t *testing.T) {
+	c := client(t, "hwid300", func(o *Options) { o.HWID = strings.Repeat("d", 300) })
+	if r, err := c.Validate(ctx, "K"); err != nil || !r.Valid {
+		t.Fatalf("validate: %v %v", r, err)
+	}
+	if _, err := c.RecordUsage(ctx, "K", 1); err != nil {
+		t.Fatalf("usage: %v", err)
+	}
+	if _, err := c.GetVariables(ctx, "K"); err != nil {
+		t.Fatalf("variables: %v", err)
+	}
+	if _, err := c.CheckUpdate(ctx, "K", "1.0.0", "stable"); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if _, err := c.Lease(ctx, "K"); err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	if _, err := c.Deactivate(ctx, "K"); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+	if got := deviceID(strings.Repeat("d", 300)); len(got) != 256 {
+		t.Fatalf("request codes: %d characters", len(got))
 	}
 }
 

@@ -36,6 +36,15 @@ func HWID() string {
 	return hwidCached
 }
 
+// deviceID is the device id a call sends: the app's own (cut to the 256 characters
+// the server takes, the same for every call and offline file) or this machine's.
+func deviceID(own string) string {
+	if own == "" {
+		return HWID()
+	}
+	return truncateRunes(own, 256)
+}
+
 // DetectOS returns "windows", "macos", "linux" or "": the names offline OS locks use.
 func DetectOS() string {
 	switch runtime.GOOS {
@@ -156,10 +165,16 @@ func storedID() string {
 	// Readable by this user only: not a secret, but a stable machine identifier.
 	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		if id, ok := read(); ok {
-			return id
+		// Another process made the file a moment ago and may still be writing it.
+		for i := 0; ; i++ {
+			if id, ok := read(); ok {
+				return id
+			}
+			if !os.IsExist(err) || i >= 20 {
+				return fresh
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		return fresh
 	}
 	_, _ = f.WriteString(fresh)
 	_ = f.Close()

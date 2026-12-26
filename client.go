@@ -29,7 +29,7 @@ import (
 var opIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
 
 // Version is this SDK's version, sent in the User-Agent.
-const Version = "2.1.0"
+const Version = "2.1.1"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
@@ -116,7 +116,7 @@ func New(publicKey string, opts *Options) (*Client, error) {
 	}
 	return &Client{
 		key:        ed25519.PublicKey(raw),
-		api:        strings.TrimRight(api, "/"),
+		api:        safeAPI(strings.TrimRight(api, "/"), opts.LocalServer),
 		productID:  opts.ProductID,
 		appVersion: truncateRunes(opts.AppVersion, 40),
 		hwid:       opts.HWID,
@@ -125,6 +125,34 @@ func New(publicKey string, opts *Options) (*Client, error) {
 		local:      opts.LocalServer,
 		files:      map[string]*serverFile{},
 	}, nil
+}
+
+var warnHTTP sync.Once
+
+// safeAPI is the address calls go to. Licers itself is always reached over https;
+// any other plain http address works, with one warning, unless it is this computer or
+// a license server on the customer's own network (Options.LocalServer).
+func safeAPI(api string, local bool) string {
+	if len(api) < 7 || !strings.EqualFold(api[:7], "http://") {
+		return api
+	}
+	host, rest := api[7:], ""
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host, rest = host[:i], host[i:]
+	}
+	name := strings.ToLower(host)
+	if i := strings.LastIndex(name, ":"); i >= 0 && !strings.HasSuffix(name, "]") {
+		name = name[:i]
+	}
+	if name == "licers.com" || strings.HasSuffix(name, ".licers.com") {
+		return "https://" + strings.TrimSuffix(strings.ToLower(host), ":80") + rest
+	}
+	if !local && name != "localhost" && !strings.HasPrefix(name, "127.") && name != "[::1]" && os.Getenv("LICERS_NO_NOTICE") == "" {
+		warnHTTP.Do(func() {
+			fmt.Fprintf(os.Stderr, "[licers] APIURL http://%s is not encrypted: anyone on the network can read the license key. Use https://. A later version will refuse this address (a license server on your own network is fine: Options.LocalServer).\n", name)
+		})
+	}
+	return api
 }
 
 // Usage is a key's credit balance, from a signed answer.
@@ -337,12 +365,7 @@ func decodeJSON(b []byte, into any) error {
 	return nil
 }
 
-func (c *Client) device() string {
-	if c.hwid != "" {
-		return c.hwid
-	}
-	return HWID()
-}
+func (c *Client) device() string { return deviceID(c.hwid) }
 
 func (c *Client) verify(message string, sig any) bool { return verifyWith(c.key, message, sig) }
 
@@ -756,7 +779,7 @@ func (c *Client) pin(body map[string]any) map[string]any {
 // Most apps want StartSession, which also heartbeats and releases it.
 func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	// The same 256 characters the server takes everywhere: the device that was bound.
-	hwid := truncateRunes(c.device(), 256)
+	hwid := c.device()
 	n := newNonce()
 	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n, "platform": platformString()})
 	if c.productID != "" {
@@ -820,7 +843,7 @@ func timeLeft(d reply, expiresAt string) *time.Duration {
 // not be reached: the computer may still be activated. Forget the key on this
 // device after a success.
 func (c *Client) Deactivate(ctx context.Context, key string) (removalsLeft int, err error) {
-	body := keyBody(key, map[string]any{"hwid": truncateRunes(c.device(), 256)})
+	body := keyBody(key, map[string]any{"hwid": c.device()})
 	if c.productID != "" {
 		body["product_id"] = c.productID
 	}
@@ -855,6 +878,11 @@ func (c *Client) heartbeat(ctx context.Context, leaseID string) (state Heartbeat
 		return Unconfirmed, "", nil
 	}
 	if status != 200 {
+		// Only Licers' own refusal ends the seat: JSON with an error. A firewall's or
+		// proxy's 403, empty or a page, says nothing about it (the signed end decides).
+		if strings.TrimSpace(d.str("error")) == "" {
+			return Unconfirmed, "", nil
+		}
 		return Lost, "", nil
 	}
 	if c.verifySigned(d, []any{"pylicense.heartbeat.v1", leaseID, d["expires_at"], n}, n, "Heartbeat", true) != nil {

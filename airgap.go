@@ -137,8 +137,13 @@ func updateOfflineState(dir string, change func(*offlineState)) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	// Windows refuses to replace a file another copy is reading at that moment:
-	// wait for the read to end (2 s at most).
+	return replaceFile(tmp, p)
+}
+
+// replaceFile moves tmp over p, or removes tmp and says why not. Windows refuses to
+// replace a file another copy is reading at that moment: wait for the read to end
+// (2 s at most).
+func replaceFile(tmp, p string) error {
 	for i := 0; ; i++ {
 		err := os.Rename(tmp, p)
 		if err == nil {
@@ -418,10 +423,7 @@ func CreateOfflineRequest(key string, opts *RequestOptions) (*OfflineCode, error
 	if k == "" {
 		return nil, newErr(KindConfig, "key is required")
 	}
-	hwid := opts.HWID
-	if hwid == "" {
-		hwid = HWID()
-	}
+	hwid := deviceID(opts.HWID)
 	nonce, err := newOfflineNonce()
 	if err != nil {
 		return nil, err
@@ -472,8 +474,9 @@ func ActivateOfflineLicense(publicKey, response, savePath string, opts *OfflineO
 	if err != nil {
 		return nil, err
 	}
+	notRequested := codedErr(KindInvalidLicense, "not_requested", "This license file doesn't answer a request made on this computer (or it was already used). Make a new request code.")
 	if _, ok := readOfflineState(opts.StateDir).Pending[lic.Nonce]; lic.Nonce == "" || !ok {
-		return nil, codedErr(KindInvalidLicense, "not_requested", "This license file doesn't answer a request made on this computer (or it was already used). Make a new request code.")
+		return nil, notRequested
 	}
 	if lic.ActivateBy != 0 && time.Now().Unix() > lic.ActivateBy {
 		return nil, codedErr(KindInvalidLicense, "activation_window", "This license file had to be put on the computer within 7 days of being made. Make a new request code.")
@@ -483,15 +486,39 @@ func ActivateOfflineLicense(publicKey, response, savePath string, opts *OfflineO
 			return nil, err
 		}
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", savePath, os.Getpid())
+	rnd := make([]byte, 4)
+	_, _ = rand.Read(rnd)
+	tmp := fmt.Sprintf("%s.%d.%s.tmp", savePath, os.Getpid(), hex.EncodeToString(rnd))
 	if err := os.WriteFile(tmp, []byte(token+"\n"), 0o600); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, savePath); err != nil {
 		_ = os.Remove(tmp)
 		return nil, err
 	}
-	_ = updateOfflineState(opts.StateDir, func(s *offlineState) { delete(s.Pending, lic.Nonce) })
+	// The request is taken under the state's lock before the file goes in: of two copies
+	// of the app with the same answer, one gets it. A file that can't be put in place
+	// gives the request back.
+	var made int64
+	var took bool
+	if err := updateOfflineState(opts.StateDir, func(s *offlineState) {
+		if made, took = s.Pending[lic.Nonce]; took {
+			delete(s.Pending, lic.Nonce)
+		}
+	}); err != nil {
+		_ = os.Remove(tmp)
+		return nil, newErr(KindConfig, "the answer could not be recorded in %s: set LICERS_HWID_DIR to a folder the app can write", filepath.Dir(offlineStateFile(opts.StateDir)))
+	}
+	if !took {
+		_ = os.Remove(tmp)
+		return nil, notRequested
+	}
+	if err := replaceFile(tmp, savePath); err != nil {
+		_ = updateOfflineState(opts.StateDir, func(s *offlineState) {
+			if s.Pending == nil {
+				s.Pending = map[string]int64{}
+			}
+			s.Pending[lic.Nonce] = made
+		})
+		return nil, err
+	}
 	return lic, nil
 }
 
@@ -522,8 +549,9 @@ func ReturnOfflineLicense(publicKey, path, activateURL, stateDir string) (*Offli
 		return nil, codedErr(KindInvalidLicense, "no_return", "This license file is older than return codes: ask the seller to free its place.")
 	}
 	ret := map[string]any{"g": grant, "l": lid, "t": time.Now().Unix()}
-	creditReport(ret, d, readOfflineState(stateDir))
 	err = updateOfflineState(stateDir, func(s *offlineState) {
+		// Counted under the lock: credits another copy spends right now are in it, or refused after it.
+		creditReport(ret, d, *s)
 		dropCounts(s, grant)
 		out := []string{grant}
 		for _, g := range s.Returned {

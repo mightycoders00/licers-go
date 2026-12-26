@@ -93,6 +93,50 @@ func TestAirgapRequestAnswerReturnAndClock(t *testing.T) {
 	}
 	_, err = ActivateOfflineLicense(pk, good, save, opts)
 	wantCode(err, "not_requested", "the same answer twice")
+
+	// The file can't be put in place (a folder is there): the request still counts.
+	again := func() string {
+		r, err := CreateOfflineRequest("KEY-1", &RequestOptions{HWID: "hw-air", StateDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lic(with(map[string]any{"nonce": r.Nonce, "activate_by": now + 3600}))
+	}
+	a1, folder := again(), filepath.Join(dir, "blocked.lic")
+	if err := os.MkdirAll(filepath.Join(folder, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ActivateOfflineLicense(pk, a1, folder, opts); err == nil {
+		t.Fatal("saved over a folder")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(left) != 0 {
+		t.Fatal("temporary files left:", left)
+	}
+	if _, err := ActivateOfflineLicense(pk, a1, filepath.Join(dir, "ok.lic"), opts); err != nil {
+		t.Fatal("after a failed save:", err)
+	}
+	// Eight copies with the same answer at once: one gets it.
+	a2, race := again(), filepath.Join(dir, "race")
+	start, out := make(chan struct{}), make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func(i int) {
+			<-start
+			_, err := ActivateOfflineLicense(pk, a2, filepath.Join(race, fmt.Sprintf("%d.lic", i)), opts)
+			out <- err
+		}(i)
+	}
+	close(start)
+	won := 0
+	for i := 0; i < 8; i++ {
+		if err := <-out; err == nil {
+			won++
+		} else {
+			wantCode(err, "not_requested", "the others")
+		}
+	}
+	if left, _ := os.ReadDir(race); won != 1 || len(left) != 1 {
+		t.Fatalf("%d copies got one answer, %d files", won, len(left))
+	}
 	if _, err := VerifyOfflineLicense(pk, save, opts); err != nil {
 		t.Fatal("check at start:", err)
 	}
@@ -394,9 +438,23 @@ func TestOfflineCredits(t *testing.T) {
 	if j := decode(pr.Code); err != nil || j["u"] != nil || j["i"] != nil {
 		t.Fatalf("plain report %v %v", j, err)
 	}
-	// The return code reports it too, and the count goes with the file.
-	ret, err := ReturnOfflineLicense(pk, save, "", dir)
-	if j := decode(ret.Code); err != nil || j["u"] != json.Number("2") || j["i"] != json.Number(fmt.Sprint(now)) || j["g"] != "g1" || j["h"] != "h1" {
+	// The return code reports it too, and the count goes with the file. Credits another
+	// copy spends while the file is being returned are in it: counted under the lock.
+	unlock, err := lockState(offlineStateFile(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ret *OfflineCode
+	done := make(chan struct{})
+	go func() { ret, err = ReturnOfflineLicense(pk, save, "", dir); close(done) }()
+	time.Sleep(200 * time.Millisecond)
+	st := readOfflineState(dir)
+	st.CreditsUsed[fmt.Sprintf("g1:%d", now)] = 3
+	sb, _ := json.Marshal(st)
+	_ = os.WriteFile(offlineStateFile(dir), sb, 0o600)
+	unlock()
+	<-done
+	if j := decode(ret.Code); err != nil || j["u"] != json.Number("3") || j["i"] != json.Number(fmt.Sprint(now)) || j["g"] != "g1" || j["h"] != "h1" {
 		t.Fatalf("return report %v %v", j, err)
 	}
 	if st := readOfflineState(dir); len(st.CreditsUsed) != 0 {
@@ -417,7 +475,9 @@ func TestOfflineCredits(t *testing.T) {
 	}
 	// 2.0.0: no product id anywhere is refused before the file is read.
 	none, _ := New(pk, nil)
-	isReq := func(err error) bool { return errors.Is(err, ErrConfig) && strings.Contains(err.Error(), "ProductID is required") }
+	isReq := func(err error) bool {
+		return errors.Is(err, ErrConfig) && strings.Contains(err.Error(), "ProductID is required")
+	}
 	if _, err := none.UseOfflineCredits(save3, 0, &oc); !isReq(err) {
 		t.Fatal("client without a product:", err)
 	}

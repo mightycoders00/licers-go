@@ -116,3 +116,12 @@ func TestOfflineCreditsCountedWith8CopiesAtOnce(t *testing.T) {
 		t.Fatalf("400 spent, %+v counted (%v)", got, err)
 	}
 }
+
+// Licers is always reached over https; any other address is kept.
+func TestSafeAPI(t *testing.T) {
+	for _, c := range [][2]string{{"http://licers.com", "https://licers.com"}, {"HTTP://Licers.com:80/x", "https://licers.com/x"}, {"http://app.licers.com", "https://app.licers.com"}, {"http://notlicers.com", "http://notlicers.com"}, {"http://licers.com.evil.test", "http://licers.com.evil.test"}, {"http://127.0.0.1:9012", "http://127.0.0.1:9012"}, {"http://licenses.corp:7400/p", "http://licenses.corp:7400/p"}} {
+		if got := safeAPI(c[0], false); got != c[1] {
+			t.Errorf("%s: %s, want %s", c[0], got, c[1])
+		}
+	}
+}
