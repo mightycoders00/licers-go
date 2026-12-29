@@ -271,6 +271,11 @@ func TestRemoteVariables(t *testing.T) {
 	if err != nil || ok || val != "" {
 		t.Fatal("missing variable")
 	}
+	// One could not be read: named, the others kept.
+	u, err := client(t, "unreadable").ReadVariables(ctx, "K")
+	if err != nil || len(u.Unreadable) != 1 || u.Unreadable[0] != "download_url" || len(u.Values) != 1 || u.Values["motd"] == "" {
+		t.Fatalf("unreadable: %v %+v", err, u)
+	}
 	_, err = client(t, "forged").GetVariables(ctx, "K")
 	wantKind(t, err, ErrSignature, "forged vars")
 }
@@ -292,6 +297,16 @@ func TestFloatingSession(t *testing.T) {
 	wantKind(t, s.EnsureActive(), ErrSeatUnavailable, "after stop")
 	_, err = client(t, "full").StartSession(ctx, "K", nil)
 	wantKind(t, err, ErrSeatUnavailable, "full")
+	// A checkout whose answer was lost is sent again with its own id; the next one has another.
+	lc := client(t, "lostlease")
+	if _, err := lc.Lease(ctx, "K"); err == nil {
+		t.Fatal("lostlease: no error")
+	}
+	for _, what := range []string{"the same id", "a new id"} {
+		if _, err := lc.Lease(ctx, "K"); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
 	for sc, want := range map[string]HeartbeatState{"forged": Lost, "gone": Lost, "down": Unconfirmed, "proxy403": Unconfirmed, "page403": Unconfirmed} {
 		if st, _ := client(t, sc).Heartbeat(ctx, "L-1"); st != want {
 			t.Fatalf("%s: got %v", sc, st)
@@ -356,7 +371,7 @@ func TestUpdateCheck(t *testing.T) {
 		t.Fatalf("%v %+v", err, u)
 	}
 	n, err := client(t, "none").CheckUpdate(ctx, "K", "2.0.0", "stable")
-	if err != nil || n.UpdateAvailable || n.Version != "" {
+	if err != nil || n.UpdateAvailable || n.Version != "" || !n.UpdatesEnded || n.UpdatesUntil != "2026-01-31T00:00:00.000Z" || u.UpdatesEnded || u.UpdatesUntil != "" {
 		t.Fatalf("none %v %+v", err, n)
 	}
 	_, err = client(t, "forged").CheckUpdate(ctx, "K", "1.0.0", "stable")

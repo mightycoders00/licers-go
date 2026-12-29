@@ -2,6 +2,7 @@ package licers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -44,6 +45,7 @@ type SignIn struct {
 	c        *Client
 	poll     string
 	interval time.Duration
+	hold     time.Duration
 	deadline time.Time
 }
 
@@ -159,6 +161,11 @@ func (s *SignIn) waitFor() time.Duration {
 	if w > time.Minute {
 		w = time.Minute
 	}
+	// A busy server (429) said how long to leave it alone: for this wait only.
+	if s.hold > w {
+		w = s.hold
+	}
+	s.hold = 0
 	if left := time.Until(s.deadline); left < w {
 		w = left
 	}
@@ -185,6 +192,11 @@ func (s *SignIn) Wait(ctx context.Context) (string, error) {
 		}
 		if err != nil && !IsNetwork(err) {
 			return "", err
+		}
+		var e *Error
+		if errors.As(err, &e) && e.Kind == KindRateLimited {
+			// (An hour is past any sign-in's life; more could overflow.)
+			s.hold = time.Duration(min(e.RetryAfter, 3600)) * time.Second
 		}
 		if time.Now().After(s.deadline) {
 			return "", newErr(KindSignInExpired, "Gave up waiting for the sign-in to be approved")

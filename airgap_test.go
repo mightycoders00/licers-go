@@ -196,9 +196,23 @@ func TestAirgapRequestAnswerReturnAndClock(t *testing.T) {
 			t.Fatalf("a file in use: %v, still there: %v", err, there)
 		}
 	}
+	// Asked first: the file stays.
+	q, err := CreateOfflineReturnCheck(pk, save, "", dir)
+	if err != nil || decode(q.Code, "LCQ1.")["g"] != "g1" || !strings.HasSuffix(q.URL, "#x="+q.Code) {
+		t.Fatalf("return check: %v %+v", err, q)
+	}
+	if _, err := os.Stat(save); err != nil {
+		t.Fatal("the check deleted the file")
+	}
 	ret, err := ReturnOfflineLicense(pk, save, "https://example.test/activate/", dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if p := PendingOfflineReturn("", dir); p == nil || p.Code != ret.Code {
+		t.Fatalf("the return code was not kept: %+v", p)
+	}
+	if PendingOfflineReturn("", t.TempDir()) != nil {
+		t.Fatal("a pending return from nowhere")
 	}
 	x := decode(ret.Code, "LCX1.")
 	if x["g"] != "g1" || x["l"] != "L1" || x["h"] != "hw-air" || !strings.HasPrefix(ret.URL, "https://example.test/activate#x=") {

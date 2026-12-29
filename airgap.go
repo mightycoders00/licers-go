@@ -62,6 +62,8 @@ type offlineState struct {
 	Seen     int64            `json:"seen,omitempty"`
 	Pending  map[string]int64 `json:"pending,omitempty"`
 	Returned []string         `json:"returned,omitempty"`
+	// ReturnCode is the last return's code, until a new file is activated.
+	ReturnCode string `json:"return_code,omitempty"`
 	// CreditsUsed counts offline credits per version of a file ("grant:issued_at").
 	CreditsUsed map[string]int64 `json:"credits_used,omitempty"`
 }
@@ -501,6 +503,7 @@ func ActivateOfflineLicense(publicKey, response, savePath string, opts *OfflineO
 	if err := updateOfflineState(opts.StateDir, func(s *offlineState) {
 		if made, took = s.Pending[lic.Nonce]; took {
 			delete(s.Pending, lic.Nonce)
+			s.ReturnCode = ""
 		}
 	}); err != nil {
 		_ = os.Remove(tmp)
@@ -522,36 +525,75 @@ func ActivateOfflineLicense(publicKey, response, savePath string, opts *OfflineO
 	return lic, nil
 }
 
+func returnable(publicKey, path string) (reply, map[string]any, error) {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, nil, newErr(KindConfig, "pass the path of the license file to return: it is deleted")
+	}
+	token, err := readLicenseToken(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := signedOffline(publicKey, token)
+	if err != nil {
+		return nil, nil, err
+	}
+	d := reply(data)
+	if d.str("grant_id") == "" || d.str("license_id") == "" {
+		return nil, nil, codedErr(KindInvalidLicense, "no_return", "This license file is older than return codes: ask the seller to free its place.")
+	}
+	var h any
+	if hw := d.str("hwid"); hw != "" {
+		h = hw
+	}
+	return d, map[string]any{"g": d.str("grant_id"), "l": d.str("license_id"), "h": h, "t": time.Now().Unix()}, nil
+}
+
+// CreateOfflineReturnCheck asks first whether the file may be given back.
+// Nothing changes on this machine: the activate page answers the code. Refused
+// (the seller's rules, or the key's limit): the customer keeps the file.
+// Promised (for 7 days): call ReturnOfflineLicense.
+func CreateOfflineReturnCheck(publicKey, path, activateURL, stateDir string) (*OfflineCode, error) {
+	d, ask, err := returnable(publicKey, path)
+	if err != nil {
+		return nil, err
+	}
+	creditReport(ask, d, readOfflineState(stateDir))
+	code := makeCode("LCQ1.", ask)
+	return &OfflineCode{Code: code, URL: codeURL(activateURL, "x", code)}, nil
+}
+
+// PendingOfflineReturn is the code of the last ReturnOfflineLicense on this
+// machine, or nil: show it again when the app was closed before the customer
+// wrote it down. Kept until a new offline file is activated here.
+func PendingOfflineReturn(activateURL, stateDir string) *OfflineCode {
+	code := readOfflineState(stateDir).ReturnCode
+	if !strings.HasPrefix(code, "LCX1.") {
+		return nil
+	}
+	return &OfflineCode{Code: code, URL: codeURL(activateURL, "x", code)}
+}
+
 // ReturnOfflineLicense gives an offline file back: the file is deleted and this
 // machine won't take it again; carry the return code to the activate page to
 // free its device place for another computer. Works for files made since
 // return codes came in (they carry a grant id). The signature is checked
 // first, so a stray file is never deleted by mistake. A file that can't be
 // deleted (in use, no permission) is refused on this machine all the same, so
-// the code is still given. activateURL "" = DefaultActivateURL; stateDir "" =
-// the device id's folder.
+// the code is still given, and kept (PendingOfflineReturn). The seller's rules
+// can refuse a return: ask first with CreateOfflineReturnCheck. activateURL ""
+// = DefaultActivateURL; stateDir "" = the device id's folder.
 func ReturnOfflineLicense(publicKey, path, activateURL, stateDir string) (*OfflineCode, error) {
-	st, err := os.Stat(path)
-	if err != nil || !st.Mode().IsRegular() {
-		return nil, newErr(KindConfig, "pass the path of the license file to return: it is deleted")
-	}
-	token, err := readLicenseToken(path)
+	d, ret, err := returnable(publicKey, path)
 	if err != nil {
 		return nil, err
 	}
-	data, err := signedOffline(publicKey, token)
-	if err != nil {
-		return nil, err
-	}
-	d := reply(data)
-	grant, lid := d.str("grant_id"), d.str("license_id")
-	if grant == "" || lid == "" {
-		return nil, codedErr(KindInvalidLicense, "no_return", "This license file is older than return codes: ask the seller to free its place.")
-	}
-	ret := map[string]any{"g": grant, "l": lid, "t": time.Now().Unix()}
+	grant, code := d.str("grant_id"), ""
 	err = updateOfflineState(stateDir, func(s *offlineState) {
 		// Counted under the lock: credits another copy spends right now are in it, or refused after it.
 		creditReport(ret, d, *s)
+		code = makeCode("LCX1.", ret)
+		s.ReturnCode = code
 		dropCounts(s, grant)
 		out := []string{grant}
 		for _, g := range s.Returned {
@@ -569,12 +611,6 @@ func ReturnOfflineLicense(publicKey, path, activateURL, stateDir string) (*Offli
 	}
 	// From here this machine refuses the file, deleted or not: the customer must get the code.
 	_ = os.Remove(path)
-	var h any
-	if hw := d.str("hwid"); hw != "" {
-		h = hw
-	}
-	ret["h"] = h
-	code := makeCode("LCX1.", ret)
 	return &OfflineCode{Code: code, URL: codeURL(activateURL, "x", code)}, nil
 }
 
@@ -657,4 +693,16 @@ func (c *Client) CheckOffline(path string, opts *OfflineOptions) (*OfflineLicens
 // ReturnOffline deletes the offline file and gives the return code for this client's activate page.
 func (c *Client) ReturnOffline(path, stateDir string) (*OfflineCode, error) {
 	return ReturnOfflineLicense(c.publicKeyB64(), path, c.ActivateURL(), stateDir)
+}
+
+// OfflineReturnCheck asks first whether the saved offline file may be given
+// back: a code for this client's activate page. The file stays; ReturnOffline
+// is for after a yes.
+func (c *Client) OfflineReturnCheck(path, stateDir string) (*OfflineCode, error) {
+	return CreateOfflineReturnCheck(c.publicKeyB64(), path, c.ActivateURL(), stateDir)
+}
+
+// PendingReturn is this machine's last return code, or nil.
+func (c *Client) PendingReturn(stateDir string) *OfflineCode {
+	return PendingOfflineReturn(c.ActivateURL(), stateDir)
 }

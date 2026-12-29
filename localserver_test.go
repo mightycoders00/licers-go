@@ -196,6 +196,9 @@ func TestSignIn(t *testing.T) {
 	if _, err := lsClient(t, "codegone", "prod-1").SignIn(bg, func(*SignIn) {}); !errors.Is(err, ErrSignInExpired) {
 		t.Fatalf("code ran out: %v", err)
 	}
+	if tok, err := lsClient(t, "busy", "prod-1").SignIn(bg, func(*SignIn) {}); err != nil || tok != token {
+		t.Fatalf("a busy server is left alone as long as it asked: %v", err)
+	}
 	var e *Error
 	if _, err := lsClient(t, "signinoff", "prod-1").StartSignIn(bg); !errors.As(err, &e) || e.Kind != KindSignIn || e.Status != 403 {
 		t.Fatalf("sign-in off: %v", err)
@@ -208,5 +211,27 @@ func TestSignIn(t *testing.T) {
 	s, _ = lsClient(t, "ok", "prod-1").StartSignIn(bg)
 	if _, err := s.Wait(ctx); !errors.Is(err, ErrSignInExpired) {
 		t.Fatalf("a cancelled wait stops: %v", err)
+	}
+}
+
+// The license server's file renewed (or replaced by a shorter one) while a session runs:
+// each heartbeat brings the file in use now, and its end counts.
+func TestLicenseServerSessionFollowsTheFile(t *testing.T) {
+	renewed, err := lsClient(t, "renewedfile", "prod-1").StartSession(bg, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer renewed.Stop()
+	cut, err := lsClient(t, "cutfile", "prod-1").StartSession(bg, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cut.Stop()
+	time.Sleep(5200 * time.Millisecond)
+	if !renewed.Active() {
+		t.Fatalf("ended with the old file: %s", renewed.LostReason())
+	}
+	if cut.Active() {
+		t.Fatal("outlived the shorter file")
 	}
 }

@@ -29,7 +29,7 @@ import (
 var opIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
 
 // Version is this SDK's version, sent in the User-Agent.
-const Version = "2.1.1"
+const Version = "2.2.0"
 
 // DefaultAPI is the hosted Licers service.
 const DefaultAPI = "https://licers.com"
@@ -80,6 +80,29 @@ type Client struct {
 	local      bool
 	filesMu    sync.Mutex
 	files      map[string]*serverFile
+	// Ids of seat checkouts whose answer never came, per key and device: the next Lease
+	// sends the same id, so the server doesn't hold the seat a second time.
+	seatMu   sync.Mutex
+	seatAsks map[string][]string
+}
+
+func (c *Client) takeSeatAsk(who string) string {
+	c.seatMu.Lock()
+	defer c.seatMu.Unlock()
+	if l := c.seatAsks[who]; len(l) > 0 {
+		c.seatAsks[who] = l[:len(l)-1]
+		return l[len(l)-1]
+	}
+	return newNonce() + newNonce()
+}
+
+func (c *Client) keepSeatAsk(who, ask string) {
+	c.seatMu.Lock()
+	defer c.seatMu.Unlock()
+	if c.seatAsks == nil {
+		c.seatAsks = map[string][]string{}
+	}
+	c.seatAsks[who] = append(c.seatAsks[who], ask)
 }
 
 // New returns a client for your account's public key (Dashboard → Integration).
@@ -118,7 +141,7 @@ func New(publicKey string, opts *Options) (*Client, error) {
 		key:        ed25519.PublicKey(raw),
 		api:        safeAPI(strings.TrimRight(api, "/"), opts.LocalServer),
 		productID:  opts.ProductID,
-		appVersion: truncateRunes(opts.AppVersion, 40),
+		appVersion: truncateRunes(opts.AppVersion, 60),
 		hwid:       opts.HWID,
 		http:       &hc,
 		onNotice:   opts.OnNotice,
@@ -266,6 +289,16 @@ func (s HeartbeatState) String() string {
 	return [...]string{"held", "lost", "unconfirmed"}[s]
 }
 
+// RemoteVariables is the outcome of Client.ReadVariables.
+type RemoteVariables struct {
+	// Values are the variables this key may see, by name. Signed.
+	Values map[string]string
+	// Unreadable names variables that are set, but that the server could not read: they
+	// are missing from Values. NOT covered by the signature: for a message or your log,
+	// not for a decision.
+	Unreadable []string
+}
+
 // UpdateInfo is the outcome of Client.CheckUpdate.
 type UpdateInfo struct {
 	// UpdateAvailable is true when a newer version than yours is published on this channel.
@@ -288,6 +321,12 @@ type UpdateInfo struct {
 	DownloadURL string
 	// Notes are NOT covered by the signature.
 	Notes string
+	// UpdatesEnded is true when a newer version exists but the key's end date has
+	// passed: a key with perpetual fallback keeps its versions, and renewing it
+	// brings updates back. NOT covered by the signature.
+	UpdatesEnded bool
+	// UpdatesUntil is when the key's updates ended (ISO 8601) with UpdatesEnded, else "".
+	UpdatesUntil string
 }
 
 // ---- plumbing -----------------------------------------------------------------
@@ -717,8 +756,19 @@ func (c *Client) GetUsage(ctx context.Context, key string) (*Usage, error) {
 
 // ---- remote variables -----------------------------------------------------------
 
-// GetVariables returns every remote variable this key may see (signature-checked).
+// GetVariables returns every remote variable this key may see (signature-checked). One
+// that is set but could not be read is missing, the same as one that was never set:
+// ReadVariables names it.
 func (c *Client) GetVariables(ctx context.Context, key string) (map[string]string, error) {
+	v, err := c.variables(ctx, key, nil)
+	if err != nil {
+		return nil, err
+	}
+	return v.Values, nil
+}
+
+// ReadVariables is GetVariables, and says which variables are set but could not be read.
+func (c *Client) ReadVariables(ctx context.Context, key string) (*RemoteVariables, error) {
 	return c.variables(ctx, key, nil)
 }
 
@@ -728,11 +778,11 @@ func (c *Client) GetVariable(ctx context.Context, key, name string) (value strin
 	if err != nil {
 		return "", false, err
 	}
-	value, ok = vars[name]
+	value, ok = vars.Values[name]
 	return value, ok, nil
 }
 
-func (c *Client) variables(ctx context.Context, key string, names []string) (map[string]string, error) {
+func (c *Client) variables(ctx context.Context, key string, names []string) (*RemoteVariables, error) {
 	hwid := c.device()
 	n := newNonce()
 	body := c.pin(keyBody(key, map[string]any{"hwid": hwid, "nonce": n}))
@@ -761,7 +811,13 @@ func (c *Client) variables(ctx context.Context, key string, names []string) (map
 	for k, v := range m {
 		out[k] = part(v)
 	}
-	return out, nil
+	var unreadable []string
+	if l, ok := d["unreadable"].([]any); ok {
+		for _, n := range l {
+			unreadable = append(unreadable, part(n))
+		}
+	}
+	return &RemoteVariables{Values: out, Unreadable: unreadable}, nil
 }
 
 // ---- floating seats -------------------------------------------------------------
@@ -781,7 +837,15 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	// The same 256 characters the server takes everywhere: the device that was bound.
 	hwid := c.device()
 	n := newNonce()
-	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n, "platform": platformString()})
+	who := key + "\n" + hwid
+	ask := c.takeSeatAsk(who)
+	settled := false // whether the server's word on this checkout is known
+	defer func() {
+		if !settled {
+			c.keepSeatAsk(who, ask)
+		}
+	}()
+	body := keyBody(key, map[string]any{"hwid": hwid, "nonce": n, "request_id": ask, "platform": platformString()})
 	if c.productID != "" {
 		body["product_id"] = c.productID
 	}
@@ -789,6 +853,7 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	if err != nil {
 		return nil, err
 	}
+	settled = status >= 400 && status < 500 && d.str("error") != ""
 	if status == 409 {
 		return nil, &Error{Kind: KindSeatUnavailable, Status: status, Message: errorOr(d, "All concurrent sessions are in use")}
 	}
@@ -817,6 +882,7 @@ func (c *Client) Lease(ctx context.Context, key string) (*Lease, error) {
 	}
 	used, _ := seats.integer("used")
 	seatsMax, _ := seats.integer("max")
+	settled = true
 	return &Lease{LeaseID: d.str("lease_id"), ProductID: d.str("product_id"), ExpiresAt: d.str("expires_at"), Interval: interval, SeatsUsed: used, SeatsMax: seatsMax, NotAfter: notAfter, left: timeLeft(d, d.str("expires_at"))}, nil
 }
 
@@ -863,30 +929,30 @@ func (c *Client) Deactivate(ctx context.Context, key string) (removalsLeft int, 
 // Heartbeat renews a seat once. Unconfirmed (server unreachable) must never
 // extend a seat on its own. expiresAt is the signed new expiry when Held.
 func (c *Client) Heartbeat(ctx context.Context, leaseID string) (state HeartbeatState, expiresAt string) {
-	state, expiresAt, _ = c.heartbeat(ctx, leaseID)
+	state, expiresAt, _, _ = c.heartbeat(ctx, leaseID)
 	return state, expiresAt
 }
 
 // heartbeat is Heartbeat with the time the seat has left by the server's clock.
-func (c *Client) heartbeat(ctx context.Context, leaseID string) (state HeartbeatState, expiresAt string, left *time.Duration) {
+func (c *Client) heartbeat(ctx context.Context, leaseID string) (state HeartbeatState, expiresAt string, left, fileLeft *time.Duration) {
 	n := newNonce()
 	status, d, err := c.post(ctx, "/api/v1/heartbeat", map[string]any{"lease_id": leaseID, "nonce": n})
 	if err != nil {
-		return Unconfirmed, "", nil
+		return Unconfirmed, "", nil, nil
 	}
 	if status == 429 {
-		return Unconfirmed, "", nil
+		return Unconfirmed, "", nil, nil
 	}
 	if status != 200 {
 		// Only Licers' own refusal ends the seat: JSON with an error. A firewall's or
 		// proxy's 403, empty or a page, says nothing about it (the signed end decides).
 		if strings.TrimSpace(d.str("error")) == "" {
-			return Unconfirmed, "", nil
+			return Unconfirmed, "", nil, nil
 		}
-		return Lost, "", nil
+		return Lost, "", nil, nil
 	}
 	if c.verifySigned(d, []any{"pylicense.heartbeat.v1", leaseID, d["expires_at"], n}, n, "Heartbeat", true) != nil {
-		return Lost, "", nil
+		return Lost, "", nil, nil
 	}
 	exp := d.str("expires_at")
 	left = timeLeft(d, exp)
@@ -898,8 +964,10 @@ func (c *Client) heartbeat(ctx context.Context, leaseID string) (state Heartbeat
 		if untilFile := time.Until(time.Unix(file.expiresAt, 0)); left == nil || untilFile < *left {
 			left = &untilFile
 		}
+		untilEnd := time.Until(time.Unix(file.expiresAt, 0))
+		fileLeft = &untilEnd
 	}
-	return Held, exp, left
+	return Held, exp, left, fileLeft
 }
 
 // Release frees a seat. Idempotent; network errors are ignored.
@@ -961,9 +1029,15 @@ func (c *Client) CheckUpdate(ctx context.Context, key, currentVersion, channel s
 		}
 	}
 	available, _ := d["update_available"].(bool)
+	ended, _ := d["updates_ended"].(bool)
+	until := ""
+	if ended {
+		until = d.str("updates_until")
+	}
 	return &UpdateInfo{
 		UpdateAvailable: available, Version: d.str("version"), Channel: channel, ProductID: d.str("product_id"),
 		Filename: d.str("filename"), Size: size, SHA256: sum, DownloadURL: d.str("download_url"), Notes: d.str("notes"),
+		UpdatesEnded: ended, UpdatesUntil: until,
 	}, nil
 }
 

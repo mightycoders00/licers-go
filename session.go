@@ -29,7 +29,8 @@ type FloatingSession struct {
 	lost     string
 	deadline time.Time // signed end plus the grace; Active is false after it
 	// notAfter: from a license server, when its server file ends. Nothing (not
-	// even the grace for a lost connection) runs past it.
+	// even the grace for a lost connection) runs past it. Each heartbeat brings the
+	// file in use now: a renewed one moves the end.
 	notAfter time.Time
 
 	stop chan struct{}
@@ -103,14 +104,18 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 	// its end) is not taken as the new advice.
 	advised := time.Duration(lease.Interval) * time.Second
 	deadline, interval := plan(lease.ExpiresAt, lease.left, advised, time.Time{})
-	capped := func() {
+	capped := func() { // (only this goroutine writes notAfter, under mu)
 		if s.notAfter.IsZero() {
 			return
 		}
 		if deadline.After(s.notAfter) {
 			deadline = s.notAfter
 		}
-		if left := time.Until(s.notAfter); left < interval {
+		left := time.Until(s.notAfter)
+		if left > 2*time.Second {
+			left /= 2 // asked again halfway: a file renewed before the end is seen in time
+		}
+		if left < interval {
 			interval = left
 			if interval < 100*time.Millisecond {
 				interval = 100 * time.Millisecond
@@ -151,7 +156,7 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 			case <-ctx.Done():
 			}
 		}()
-		state, exp, left := s.client.heartbeat(ctx, id)
+		state, exp, left, fileLeft := s.client.heartbeat(ctx, id)
 		cancel()
 		select {
 		case <-s.stop:
@@ -164,6 +169,11 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 			return
 		case Held:
 			deadline, interval = plan(exp, left, advised, deadline)
+			if fileLeft != nil {
+				s.mu.Lock()
+				s.notAfter = time.Now().Add(*fileLeft)
+				s.mu.Unlock()
+			}
 			capped()
 			s.setDeadline(deadline)
 		case Unconfirmed:
@@ -179,10 +189,10 @@ func (s *FloatingSession) run(lease *Lease, onLost func(string)) {
 // grace, even while a heartbeat is still waiting for an answer. No network call.
 func (s *FloatingSession) Active() bool {
 	s.mu.Lock()
-	held, deadline := s.leaseID != "", s.deadline
+	held, deadline, notAfter := s.leaseID != "", s.deadline, s.notAfter
 	s.mu.Unlock()
 	now := time.Now()
-	return held && (deadline.IsZero() || !now.After(deadline)) && (s.notAfter.IsZero() || now.Before(s.notAfter))
+	return held && (deadline.IsZero() || !now.After(deadline)) && (notAfter.IsZero() || now.Before(notAfter))
 }
 
 func (s *FloatingSession) setDeadline(d time.Time) {
